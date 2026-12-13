@@ -131,9 +131,9 @@
 - [x] run `go test ./...`
 
 ### Task 5: [Final] Update documentation
-- [ ] `docs/management-api-v8.md:200`: replace "Probes update observations without clearing cooldowns" with the new rule. An available probe on an auth-level `credential_quota` block triggers the same reset as `/routing/cooldown/reset`, including the non-quota and forced model cooldowns it clears.
-- [ ] `docs/management-api-v8.md:153` and `:1133`: adjust the wording so it stays consistent
-- [ ] check `:1007` (quota reserve "never writes cooldown state") still reads correctly; the reserve itself is unchanged
+- [x] `docs/management-api-v8.md:200`: replace "Probes update observations without clearing cooldowns" with the new rule. An available probe on an auth-level `credential_quota` block triggers the same reset as `/routing/cooldown/reset`, including the non-quota and forced model cooldowns it clears.
+- [x] `docs/management-api-v8.md:153` and `:1133`: adjust the wording so it stays consistent
+- [x] check `:1007` (quota reserve "never writes cooldown state") still reads correctly; the reserve itself is unchanged (still accurate, now at :1022)
 
 ## Technical Details
 - Lock order in `ObserveQuotaProbe`: `lockAuthMutation(base.ID)`, then `m.mu`. This matches `ResetQuota` and `markResult`, so it cannot deadlock against them.

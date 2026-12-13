@@ -150,7 +150,9 @@ observations do not provide a ranking; credentials without a usable reset are
 skipped only while another candidate has one, and when no candidate has one the
 selector uses round-robin. Other providers use the same round-robin fallback.
 Model-specific additional limits, code-review limits, and paid overage do not
-influence this strategy. Existing quota cooldowns still govern availability.
+influence this strategy. Existing quota cooldowns still govern availability; an
+available usage probe can release a credential-level quota cooldown early (see
+below).
 
 Established sessions keep their credential even when another account gains an
 earlier reset or higher manual priority. An unavailable, disabled, or removed
@@ -197,9 +199,22 @@ different accounts. Quota refresh probes do not update this activity.
 Quota observations come from normal upstream responses and successful Codex or
 Claude usage probes through `POST /v8/management/requests/api-call`. Refresh quotas
 in CPAMC after adding accounts or restarting to initialize accounts that have
-not yet served requests. Probes update observations without clearing cooldowns or
-counting as model requests. No background token consumption is generated: the
-strategy routes incoming work. It does not initiate traffic to spend a balance.
+not yet served requests. Probes update observations without counting as model
+requests. A probe does not clear cooldowns, with one exception: when the
+credential sits in an active credential-level `credential_quota` cooldown (a usage
+limit `429` that blocks the whole account) and the probe shows quota left in every
+window it reports, the probe runs the same reset as
+`POST /v8/management/routing/cooldown/reset`. For Codex the probe must also report
+`limit_reached: false` and `allowed: true`; a probe whose body carries a malformed
+window never qualifies. Like the manual reset, this clears every cooldown on the
+credential, including non-quota model cooldowns (for example `transient_error` or
+`model_not_supported`) and forced cooldowns. The reset is skipped for disabled or
+terminally unauthorized credentials, for model-scoped quota blocks the probe
+cannot see, and when the credential changed while the probe was in flight. The
+probe response format is unchanged; the release shows up in `quota_blocked` and
+`cooldowns` of `GET /v8/management/credentials`. No background token consumption
+is generated: the strategy routes incoming work. It does not initiate traffic to
+spend a balance.
 
 For a local CPAMC build, copy its generated `dist/index.html` to the server's
 `static/management.html` and set `management.disable-auto-update-panel: true`
@@ -1129,8 +1144,8 @@ retain the corresponding business operation's fields.
 | `/config/upstream/<provider>` | GET, PUT, PATCH, DELETE | Manage shared provider settings. |
 | `/server/server-id` | GET | Get the active deployment UUID. |
 | `/server/latest-version` | GET | Get latest release information. |
-| `/requests/api-call` | POST | Make an authenticated upstream call. |
-| `/routing/cooldown/reset` | POST | Clear credential cooldown. |
+| `/requests/api-call` | POST | Make an authenticated upstream call. A successful Codex or Claude usage probe records a quota observation and may release a credential-level quota cooldown (see [Subscription priority and session affinity](#subscription-priority-and-session-affinity)). |
+| `/routing/cooldown/reset` | POST | Clear credential cooldown. Available usage probes trigger the same reset for credentials in a credential-level quota cooldown. |
 | `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/routing/activity` | GET | Get each credential's latest actual selection time. |
