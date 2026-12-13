@@ -176,13 +176,19 @@ func TestAPICallQuotaRequiresKnownSuccessfulProbe(t *testing.T) {
 	}
 }
 
-func TestAPICallV8ObservesQuotaWithoutChangingLegacyAPICall(t *testing.T) {
+// newCodexUsageTLSServer serves body for every request and routes all
+// connections of http.DefaultTransport to it, so management API calls to
+// https://chatgpt.com reach the fake usage endpoint. A request carrying
+// X-Test-Redirect to the usage path is redirected away from it. The swap of the
+// process-wide transport means callers must not run in parallel.
+func newCodexUsageTLSServer(t *testing.T, body string) {
+	t.Helper()
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Test-Redirect") != "" && r.URL.Path == "/backend-api/wham/usage" {
 			http.Redirect(w, r, "https://chatgpt.com/other", http.StatusFound)
 			return
 		}
-		_, _ = w.Write([]byte(codexProbeFixture))
+		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(upstream.Close)
 	transport := upstream.Client().Transport.(*http.Transport).Clone()
@@ -196,6 +202,10 @@ func TestAPICallV8ObservesQuotaWithoutChangingLegacyAPICall(t *testing.T) {
 		http.DefaultTransport = previousTransport
 		transport.CloseIdleConnections()
 	})
+}
+
+func TestAPICallV8ObservesQuotaWithoutChangingLegacyAPICall(t *testing.T) {
+	newCodexUsageTLSServer(t, codexProbeFixture)
 	for i, test := range []struct {
 		name                     string
 		v8, host, redirect, want bool
@@ -244,6 +254,68 @@ func TestAPICallV8ObservesQuotaWithoutChangingLegacyAPICall(t *testing.T) {
 			}
 			if !test.want && !reflect.DeepEqual(got, auth) {
 				t.Fatal("non-probe API call changed credential state")
+			}
+		})
+	}
+}
+
+func TestAPICallV8ProbeReleasesCredentialQuotaCooldown(t *testing.T) {
+	for _, test := range []struct {
+		name, body string
+		released   bool
+	}{
+		{name: "available", released: true,
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}}}`},
+		{name: "invalid secondary window",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			newCodexUsageTLSServer(t, test.body)
+			manager := coreauth.NewManager(nil, nil, nil)
+			recoverAt := time.Now().Add(48 * time.Hour)
+			auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+				ID: "probe-release-" + strings.ReplaceAll(test.name, " ", "-"), Provider: "codex", Status: coreauth.StatusError,
+				Unavailable: true, NextRetryAfter: recoverAt,
+				Metadata:  map[string]any{"access_token": "test-token", "account_id": "test-account"},
+				LastError: &coreauth.Error{Code: "rate_limit", HTTPStatus: http.StatusTooManyRequests},
+				Quota:     coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: recoverAt},
+				ModelStates: map[string]*coreauth.ModelState{
+					"gpt-5": {Status: coreauth.StatusError, Unavailable: true, NextRetryAfter: recoverAt,
+						Quota: coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: recoverAt}},
+				},
+			})
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			if !auth.Quota.Exceeded || !auth.Unavailable {
+				t.Fatal("fixture lost its credential_quota block on Register")
+			}
+			handler := &Handler{authManager: manager}
+			router := gin.New()
+			router.POST("/", handler.APICallV8)
+			body, errMarshal := json.Marshal(apiCallRequest{AuthIndexSnake: &auth.Index, Method: http.MethodGet,
+				URL: "https://chatgpt.com/backend-api/wham/usage", Header: map[string]string{
+					"Authorization": "Bearer $TOKEN$", "Chatgpt-Account-Id": "test-account",
+				}})
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body))))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+			}
+			got, _ := manager.GetByID(auth.ID)
+			if len(got.Quota.Signals) == 0 {
+				t.Fatal("probe was not observed")
+			}
+			blocked := got.Quota.Exceeded || got.Unavailable || !got.NextRetryAfter.IsZero()
+			for _, state := range got.ModelStates {
+				blocked = blocked || state.Unavailable || state.Quota.Exceeded
+			}
+			if blocked == test.released {
+				t.Fatalf("released = %v, want %v: quota=%+v unavailable=%v retry=%v models=%+v",
+					!blocked, test.released, got.Quota, got.Unavailable, got.NextRetryAfter, got.ModelStates)
 			}
 		})
 	}

@@ -120,10 +120,10 @@
 - ➕ implementation notes: `registeredModels` (`modelsForRegisteredAuth`) is read before taking the locks in both `ResetQuota` and `ObserveQuotaProbe`, so no registry lock is taken under `m.mu`. The reset keeps the probe observation (`applyCooldownFields` touches only cooldown fields). The persist uses `context.Background()` because `ObserveQuotaProbe` has no context parameter.
 
 ### Task 3: Cover the management API path
-- [ ] in `api_tools_quota_test.go`, extract `newCodexUsageTLSServer(t, body string)`. It handles the `http.DefaultTransport` swap and cleanup. Make the existing test use it, and do not use `t.Parallel`.
-- [ ] add a test that drives `APICallV8` against that server for a Codex credential in a `credential_quota` cooldown, with body `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}}}`, and asserts through `GetByID` that the cooldown is gone
-- [ ] add the negative case: the same body with an invalid `secondary_window` (e.g. no reset fields) keeps the cooldown
-- [ ] run `go test ./internal/api/handlers/management/...` - must pass before task 4
+- [x] in `api_tools_quota_test.go`, extract `newCodexUsageTLSServer(t, body string)`. It handles the `http.DefaultTransport` swap and cleanup. Make the existing test use it, and do not use `t.Parallel`.
+- [x] add a test that drives `APICallV8` against that server for a Codex credential in a `credential_quota` cooldown, with body `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}}}`, and asserts through `GetByID` that the cooldown is gone
+- [x] add the negative case: the same body with an invalid `secondary_window` (e.g. no reset fields) keeps the cooldown
+- [x] run `go test ./internal/api/handlers/management/...` - must pass before task 4
 
 ### Task 4: Verify acceptance criteria
 - [ ] run `gofmt -l .` (no output) and the compile check from `AGENTS.md`
