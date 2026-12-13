@@ -30,9 +30,10 @@ const QuotaProbeAdditionalLimitReachedHeader = "X-Codex-Additional-Limit-Reached
 // sits in an active auth-level credential_quota cooldown, the probe runs the same
 // reset as Manager.ResetQuota, which also clears the credential's other model and
 // forced cooldowns. The check and the reset run in one critical section, and are
-// skipped for disabled or terminally unauthorized credentials and for credentials
-// that changed while the probe was in flight. Otherwise the probe only records
-// the observation and never persists credential data.
+// skipped for disabled or terminally unauthorized credentials, for a cooldown
+// whose recorded cause the probe does not report, and for credentials that
+// changed while the probe was in flight. Otherwise the probe only records the
+// observation and never persists credential data.
 func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt time.Time) bool {
 	if m == nil || base == nil || base.ID == "" || startedAt.IsZero() {
 		return false
@@ -66,6 +67,7 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 	}
 	shouldReset := quotaProbeShowsAvailable(provider, observation, now) &&
 		current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) &&
+		quotaProbeSeesCooldownCause(provider, current) &&
 		!current.Disabled && current.Status != StatusDisabled && !hasUnauthorizedAuthFailure(current) &&
 		!current.UpdatedAt.After(startedAt)
 	current.Quota = mergeQuotaObservation(current.Quota, observation)
@@ -113,6 +115,43 @@ func quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool
 		return claudeProbeWindowsUnstarted(q.Signals)
 	}
 	return ok && percent > 0
+}
+
+// quotaProbeSeesCooldownCause reports whether the recorded cause of the
+// credential's credential_quota cooldown is a limit the usage probe reports. A
+// Codex account-wide quota error (billing exhaustion or the Subscription Sharing
+// limit) and a Claude rejection on a claim other than the shared 5h and 7d
+// windows (a model-family weekly limit such as seven_day_opus, or an overage
+// claim) block the whole credential while the probed windows still look
+// available, so releasing such a block would only let the next request trip it
+// again. A cooldown without a recorded cause counts as visible.
+func quotaProbeSeesCooldownCause(provider string, current *Auth) bool {
+	switch provider {
+	case "codex":
+		if current.LastError == nil {
+			return true
+		}
+		cause := strings.ToLower(current.LastError.Code + " " + current.LastError.Message)
+		for _, code := range []string{"insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"} {
+			if strings.Contains(cause, code) {
+				return false
+			}
+		}
+	case "claude":
+		signals := current.Quota.cooldownSignals
+		for key, value := range signals {
+			window, ok := claudeUnifiedWindowName(key)
+			if ok && window != "5h" && window != "7d" && strings.EqualFold(strings.TrimSpace(value), "rejected") {
+				return false
+			}
+		}
+		switch strings.ToLower(quotaSignal(signals, "Anthropic-Ratelimit-Unified-Representative-Claim")) {
+		case "", "five_hour", "seven_day":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // claudeProbeWindowsUnstarted reports whether the probe carries at least one

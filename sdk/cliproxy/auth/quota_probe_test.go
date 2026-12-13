@@ -444,6 +444,67 @@ func TestManagerObserveQuotaProbeKeepsCooldownWithoutReset(t *testing.T) {
 	}
 }
 
+func TestManagerObserveQuotaProbeKeepsCooldownCausedOutsideProbe(t *testing.T) {
+	for _, test := range []struct {
+		name, provider string
+		lastError      *Error
+		signals        map[string]string
+	}{
+		{name: "codex insufficient quota", provider: "codex",
+			lastError: &Error{HTTPStatus: 429, Message: `{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}`}},
+		{name: "codex credit balance exhausted", provider: "codex",
+			lastError: &Error{HTTPStatus: 429, Message: `{"error":{"code":"credit_balance_exhausted","message":"Credits exhausted."}}`}},
+		{name: "codex subscription sharing limit", provider: "codex",
+			lastError: &Error{HTTPStatus: 429, Message: `{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"The ChatGPT user has reached their Subscription Sharing usage limit."}}`}},
+		{name: "claude model family claim", provider: "claude", signals: map[string]string{
+			"Anthropic-Ratelimit-Unified-Status":               "rejected",
+			"Anthropic-Ratelimit-Unified-5h-Status":            "allowed",
+			"Anthropic-Ratelimit-Unified-7d-Status":            "allowed",
+			"Anthropic-Ratelimit-Unified-Representative-Claim": "seven_day_opus",
+		}},
+		{name: "claude model family window", provider: "claude", signals: map[string]string{
+			"Anthropic-Ratelimit-Unified-Status":         "rejected",
+			"Anthropic-Ratelimit-Unified-7d_opus-Status": "rejected",
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			startedAt := time.Now().Add(-time.Second)
+			base := registerQuotaBlockedAuth(t, manager, "probe-keep-cause-"+strings.ReplaceAll(test.name, " ", "-"), test.provider, startedAt)
+			current := manager.auths[base.ID]
+			if test.lastError != nil {
+				current.LastError = test.lastError
+			}
+			current.Quota.cooldownSignals = test.signals
+			if !manager.ObserveQuotaProbe(base, availableProbeHeaders(test.provider), startedAt) {
+				t.Fatal("expected observation to be recorded")
+			}
+			got, _ := manager.GetByID(base.ID)
+			if !got.Quota.Exceeded || !hasActiveModelQuotaBlock(got) {
+				t.Fatalf("probe released a cooldown it cannot see: quota=%+v", got.Quota)
+			}
+			if len(got.Quota.Signals) == 0 {
+				t.Fatal("probe observation not recorded")
+			}
+		})
+	}
+}
+
+func TestManagerObserveQuotaProbeResetsClaudeSharedWindowRejection(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	startedAt := time.Now().Add(-time.Second)
+	base := registerQuotaBlockedAuth(t, manager, "probe-reset-claude-7d-rejection", "claude", startedAt)
+	manager.auths[base.ID].Quota.cooldownSignals = map[string]string{
+		"Anthropic-Ratelimit-Unified-Status":               "rejected",
+		"Anthropic-Ratelimit-Unified-7d-Status":            "rejected",
+		"Anthropic-Ratelimit-Unified-Representative-Claim": "seven_day",
+	}
+	if !manager.ObserveQuotaProbe(base, availableProbeHeaders("claude"), startedAt) {
+		t.Fatal("expected observation to be recorded")
+	}
+	assertQuotaCooldownCleared(t, manager, base.ID)
+}
+
 func hasActiveModelQuotaBlock(auth *Auth) bool {
 	state := auth.ModelStates["test-model"]
 	return state != nil && state.Unavailable && state.Quota.Exceeded

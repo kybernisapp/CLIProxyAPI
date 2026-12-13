@@ -220,9 +220,14 @@ model-scoped quota blocks held alongside the credential-level one, non-quota mod
 cooldowns (for example `transient_error` or `model_not_supported`), and forced
 cooldowns. The reset is skipped for disabled or terminally unauthorized
 credentials, when the only quota block is model-scoped (the probe cannot tell
-which model a block belongs to), and when the credential changed while the probe was in
-flight. With `upstream.codex.model-level-cooling` or
-`upstream.claude.model-level-cooling` enabled, usage-limit `429`s produce
+which model a block belongs to), when the credential changed while the probe was in
+flight, and when the recorded cause of the block is a limit the probe does not
+report: a Codex account-wide quota error (`insufficient_quota`,
+`credit_balance_exhausted`, or `subscription_sharing_usage_limit_exceeded`, which
+stay credential-level even with model-level cooling) or a Claude rejection on a
+claim other than the shared 5h and 7d windows (for example `seven_day_opus` or an
+overage claim). With `upstream.codex.model-level-cooling` or
+`upstream.claude.model-level-cooling` enabled, other usage-limit `429`s produce
 model-scoped blocks, so probes do not release them early. The probe response
 format is unchanged; the release shows up in `quota_blocked` and `cooldowns` of
 `GET /v8/management/credentials`. No background token consumption is generated:
