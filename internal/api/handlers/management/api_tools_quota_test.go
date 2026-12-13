@@ -40,7 +40,9 @@ func TestQuotaProbeHeaders(t *testing.T) {
 		}},
 		{name: "unrelated JSON", provider: "codex", body: `{"status":"ok"}`},
 		{name: "missing utilization", provider: "claude", body: `{"five_hour":{"resets_at":"2027-01-01T00:00:00Z"}}`},
-		{name: "null reset", provider: "claude", body: `{"five_hour":{"utilization":0,"resets_at":null}}`},
+		{name: "null reset", provider: "claude", body: `{"five_hour":{"utilization":0,"resets_at":null}}`, want: map[string]string{
+			"Anthropic-Ratelimit-Unified-5h-Utilization": "0",
+		}},
 		{name: "invalid reset", provider: "claude", body: `{"five_hour":{"utilization":10,"resets_at":"yesterday"}}`},
 		{name: "invalid utilization", provider: "claude", body: `{"five_hour":{"utilization":101,"resets_at":"2027-01-01T00:00:00Z"}}`},
 		{name: "negative utilization", provider: "codex", body: `{"rate_limit":{"primary_window":{"used_percent":-1,"limit_window_seconds":18000,"reset_at":1800000000}}}`},
@@ -70,7 +72,13 @@ func TestQuotaProbeHeaders(t *testing.T) {
 		{name: "claude unused window without reset", provider: "claude",
 			body: `{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":10,"resets_at":"2027-01-02T00:00:00Z"}}`,
 			want: map[string]string{
+				"Anthropic-Ratelimit-Unified-5h-Utilization": "0",
 				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.1", "Anthropic-Ratelimit-Unified-7d-Reset": "1798848000",
+			}},
+		{name: "claude both windows unused", provider: "claude",
+			body: `{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":0,"resets_at":null}}`,
+			want: map[string]string{
+				"Anthropic-Ratelimit-Unified-5h-Utilization": "0", "Anthropic-Ratelimit-Unified-7d-Utilization": "0",
 			}},
 		{name: "claude used window without reset", provider: "claude",
 			body: `{"five_hour":{"utilization":20,"resets_at":null},"seven_day":{"utilization":10,"resets_at":"2027-01-02T00:00:00Z"}}`,

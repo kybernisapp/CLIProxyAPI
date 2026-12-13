@@ -89,7 +89,7 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 // quotaProbeShowsAvailable reports whether a probe observation shows quota left
 // in every window it carries. A Codex probe must also explicitly report that the
 // limit is not reached and requests are allowed. An incomplete probe, or one
-// without any usable window, never counts as available.
+// without any window, never counts as available.
 func quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool {
 	if quotaSignal(q.Signals, QuotaProbeIncompleteHeader) != "" {
 		return false
@@ -100,5 +100,27 @@ func quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool
 		return false
 	}
 	percent, ok := subscriptionRemainingForAuth(&Auth{Provider: provider, Quota: q}, now)
+	if !ok && provider == "claude" {
+		return claudeProbeWindowsUnstarted(q.Signals)
+	}
 	return ok && percent > 0
+}
+
+// claudeProbeWindowsUnstarted reports whether the probe carries at least one
+// Claude window and every window it carries is unused and not yet started:
+// utilization 0 without a reset. Routing skips such windows as unusable, so
+// subscriptionRemainingForAuth finds none, yet the account is fully available.
+func claudeProbeWindowsUnstarted(signals map[string]string) bool {
+	found := false
+	for _, prefix := range subscriptionWindowPrefixes("claude") {
+		used := quotaSignal(signals, prefix+"utilization")
+		if used == "" {
+			continue
+		}
+		if used != "0" || quotaSignal(signals, prefix+"reset") != "" {
+			return false
+		}
+		found = true
+	}
+	return found
 }

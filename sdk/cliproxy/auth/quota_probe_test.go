@@ -2,12 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 func TestManagerObserveQuotaProbePreservesRuntimeState(t *testing.T) {
@@ -28,12 +31,16 @@ func TestManagerObserveQuotaProbePreservesRuntimeState(t *testing.T) {
 		t.Fatal(errRegister)
 	}
 	startedAt := time.Now().Add(-time.Second)
-	// Pin UpdatedAt before the probe so only the limit-reached flag keeps the
-	// probe from releasing the credential_quota block.
+	// Pin UpdatedAt before the probe and send an otherwise available probe, so
+	// only the limit-reached flag keeps it from releasing the credential_quota
+	// block.
 	manager.auths[base.ID].UpdatedAt = startedAt.Add(-time.Hour)
 	base = manager.auths[base.ID].Clone()
+	resetAt := strconv.FormatInt(reset.Unix(), 10)
 	headers := http.Header{
-		"X-Codex-Primary-Used-Percent": {"25"}, "X-Codex-Limit-Reached": {"true"}, "Authorization": {"ignored"},
+		"X-Codex-Allowed": {"true"}, "X-Codex-Limit-Reached": {"true"},
+		"X-Codex-Primary-Used-Percent": {"25"}, "X-Codex-Primary-Reset-At": {resetAt},
+		"Authorization": {"ignored"},
 	}
 	if !manager.ObserveQuotaProbe(base, headers, startedAt) {
 		t.Fatal("expected observation to be recorded")
@@ -45,7 +52,10 @@ func TestManagerObserveQuotaProbePreservesRuntimeState(t *testing.T) {
 	want := base.Clone()
 	want.Generation++
 	want.Quota.ObservedAt = startedAt
-	want.Quota.Signals = map[string]string{"X-Codex-Primary-Used-Percent": "25", "X-Codex-Limit-Reached": "true"}
+	want.Quota.Signals = map[string]string{
+		"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "true",
+		"X-Codex-Primary-Used-Percent": "25", "X-Codex-Primary-Reset-At": resetAt,
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("probe changed unrelated state: got %+v, want %+v", got, want)
 	}
@@ -150,12 +160,25 @@ func TestQuotaProbeShowsAvailable(t *testing.T) {
 		{name: "codex no windows", provider: "codex", signals: codex(nil,
 			"X-Codex-Primary-Used-Percent", "X-Codex-Primary-Reset-At", "X-Codex-Secondary-Used-Percent", "X-Codex-Secondary-Reset-At")},
 		{name: "codex incomplete", provider: "codex", signals: codex(incomplete)},
+		{name: "codex primary only", provider: "codex", want: true,
+			signals: codex(nil, "X-Codex-Secondary-Used-Percent", "X-Codex-Secondary-Reset-At")},
 		{name: "claude available", provider: "claude", signals: claude(nil), want: true},
 		{name: "claude window exhausted", provider: "claude", signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "1"})},
 		{name: "claude no windows", provider: "claude", signals: claude(nil,
 			"Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset",
 			"Anthropic-Ratelimit-Unified-7d-Utilization", "Anthropic-Ratelimit-Unified-7d-Reset")},
 		{name: "claude incomplete", provider: "claude", signals: claude(incomplete)},
+		{name: "claude seven day only", provider: "claude", want: true,
+			signals: claude(nil, "Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset")},
+		{name: "claude windows unstarted", provider: "claude", want: true,
+			signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "0"},
+				"Anthropic-Ratelimit-Unified-5h-Reset", "Anthropic-Ratelimit-Unified-7d-Reset")},
+		{name: "claude unstarted window beside exhausted window", provider: "claude",
+			signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "1"},
+				"Anthropic-Ratelimit-Unified-5h-Reset")},
+		{name: "claude unstarted window beside expired window", provider: "claude",
+			signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Reset": "1699990000"},
+				"Anthropic-Ratelimit-Unified-5h-Reset")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			quota := QuotaState{ObservedAt: observedAt, Signals: test.signals}
@@ -185,14 +208,13 @@ func TestManagerObserveQuotaProbeKeepsIncompleteMarker(t *testing.T) {
 		t.Fatalf("signals = %v, want the incomplete marker", got.Quota.Signals)
 	}
 	var generation QuotaState
-	if generation.ObserveResponseHeadersForProvider("codex", headers, startedAt) &&
-		generation.Signals[QuotaProbeIncompleteHeader] != "" {
+	if !generation.ObserveResponseHeadersForProvider("codex", headers, startedAt) {
+		t.Fatal("expected the generation observation to be recorded")
+	}
+	if generation.Signals[QuotaProbeIncompleteHeader] != "" {
 		t.Fatal("generation responses must not store the probe marker")
 	}
 }
-
-// The persist-error warn path of the probe reset is not unit-tested: a manager
-// from NewManager(nil, nil, nil) has no store, so persistLocked never fails.
 
 // registerQuotaBlockedAuth registers a credential in an active auth-level
 // credential_quota cooldown with a quota-blocked model. UpdatedAt and the quota
@@ -259,23 +281,97 @@ func assertQuotaCooldownCleared(t *testing.T, manager *Manager, id string) {
 }
 
 func TestManagerObserveQuotaProbeResetsCredentialQuotaCooldown(t *testing.T) {
-	for _, provider := range []string{"codex", "claude"} {
-		t.Run(provider, func(t *testing.T) {
+	for _, test := range []struct {
+		name, provider string
+		headers        http.Header
+	}{
+		{name: "codex", provider: "codex", headers: availableProbeHeaders("codex")},
+		{name: "claude", provider: "claude", headers: availableProbeHeaders("claude")},
+		// Unused windows that have not started carry no reset.
+		{name: "claude unstarted windows", provider: "claude", headers: http.Header{
+			"Anthropic-Ratelimit-Unified-5h-Utilization": {"0"}, "Anthropic-Ratelimit-Unified-7d-Utilization": {"0"},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			manager := NewManager(nil, nil, nil)
 			startedAt := time.Now().Add(-time.Second)
-			base := registerQuotaBlockedAuth(t, manager, "probe-reset-"+provider, provider, startedAt)
-			if !manager.ObserveQuotaProbe(base, availableProbeHeaders(provider), startedAt) {
+			base := registerQuotaBlockedAuth(t, manager, "probe-reset-"+strings.ReplaceAll(test.name, " ", "-"), test.provider, startedAt)
+			if !manager.ObserveQuotaProbe(base, test.headers, startedAt) {
 				t.Fatal("expected observation to be recorded")
 			}
 			assertQuotaCooldownCleared(t, manager, base.ID)
 			manager.scheduler.mu.Lock()
-			scheduled := manager.scheduler.providers[provider].auths[base.ID].auth.Clone()
+			scheduled := manager.scheduler.providers[test.provider].auths[base.ID].auth.Clone()
 			manager.scheduler.mu.Unlock()
 			if scheduled.Quota.Exceeded || scheduled.Unavailable {
 				t.Fatal("scheduler kept the released cooldown")
 			}
 		})
 	}
+}
+
+func TestManagerObserveQuotaProbeResetRefreshesRegistryAndStores(t *testing.T) {
+	const authID = "probe-reset-stores"
+	store := &countingStore{}
+	cooldownStore := &recordingCooldownStateStore{}
+	manager := NewManager(store, nil, nil)
+	manager.SetCooldownStateStore(cooldownStore)
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: "test-model"}})
+	t.Cleanup(func() { reg.UnregisterClient(authID) })
+	startedAt := time.Now().Add(-time.Second)
+	base := registerQuotaBlockedAuth(t, manager, authID, "codex", startedAt)
+	reg.SetModelQuotaExceeded(authID, "test-model")
+	reg.SuspendClientModel(authID, "test-model", "quota")
+	if !reg.IsModelSuspendedForClient(authID, "test-model") {
+		t.Fatal("fixture model is not suspended in the registry")
+	}
+
+	// A probe that does not qualify only records the observation.
+	limited := availableProbeHeaders("codex")
+	limited.Set("X-Codex-Limit-Reached", "true")
+	savesBefore := store.saveCount.Load()
+	if !manager.ObserveQuotaProbe(base, limited, startedAt) {
+		t.Fatal("expected observation to be recorded")
+	}
+	if got := store.saveCount.Load(); got != savesBefore {
+		t.Fatalf("probe without reset saved the credential %d times", got-savesBefore)
+	}
+	if !reg.IsModelSuspendedForClient(authID, "test-model") {
+		t.Fatal("probe without reset released the registry suspension")
+	}
+
+	cooldownSavesBefore := cooldownStore.saveCount.Load()
+	if !manager.ObserveQuotaProbe(base, availableProbeHeaders("codex"), startedAt) {
+		t.Fatal("expected observation to be recorded")
+	}
+	assertQuotaCooldownCleared(t, manager, authID)
+	if got := store.saveCount.Load(); got != savesBefore+1 {
+		t.Fatalf("auth store saves after reset = %d, want 1", got-savesBefore)
+	}
+	if reg.IsModelSuspendedForClient(authID, "test-model") {
+		t.Fatal("reset kept the registry suspension")
+	}
+	if cooldownStore.saveCount.Load() == cooldownSavesBefore {
+		t.Fatal("reset did not persist the cooldown store")
+	}
+	for _, record := range cooldownStore.savedRecords() {
+		if record.AuthID == authID {
+			t.Fatalf("cooldown store kept a record for the released credential: %+v", record)
+		}
+	}
+}
+
+func TestManagerObserveQuotaProbeResetKeepsReleaseWhenPersistFails(t *testing.T) {
+	manager := NewManager(&mockFailingAuthStoreForResetQuota{saveErr: errors.New("simulated disk write failure")}, nil, nil)
+	startedAt := time.Now().Add(-time.Second)
+	base := registerQuotaBlockedAuth(t, manager, "probe-reset-persist-error", "codex", startedAt)
+	// The persist error is only logged: the probe still reports the observation
+	// and the release stays in memory.
+	if !manager.ObserveQuotaProbe(base, availableProbeHeaders("codex"), startedAt) {
+		t.Fatal("expected observation to be recorded")
+	}
+	assertQuotaCooldownCleared(t, manager, base.ID)
 }
 
 func TestManagerObserveQuotaProbeResetClearsNonQuotaModelCooldowns(t *testing.T) {
@@ -299,7 +395,7 @@ func TestManagerObserveQuotaProbeResetClearsNonQuotaModelCooldowns(t *testing.T)
 }
 
 func TestManagerObserveQuotaProbeKeepsCooldownWithoutReset(t *testing.T) {
-	for _, test := range []string{"model-only quota block", "updated during probe", "disabled", "status disabled", "unauthorized"} {
+	for _, test := range []string{"model-only quota block", "expired credential quota", "updated during probe", "disabled", "status disabled", "unauthorized"} {
 		t.Run(test, func(t *testing.T) {
 			manager := NewManager(nil, nil, nil)
 			startedAt := time.Now().Add(-time.Second)
@@ -307,8 +403,11 @@ func TestManagerObserveQuotaProbeKeepsCooldownWithoutReset(t *testing.T) {
 			current := manager.auths[base.ID]
 			switch test {
 			case "model-only quota block":
-				current.Quota = QuotaState{ObservedAt: current.Quota.ObservedAt}
+				// A model quota block aggregates onto the auth as reason "quota".
+				current.Quota.Reason = "quota"
 				current.ModelStates["test-model"].Quota.Reason = "quota"
+			case "expired credential quota":
+				current.Quota.NextRecoverAt = startedAt.Add(-time.Minute)
 			case "updated during probe":
 				current.UpdatedAt = startedAt.Add(time.Millisecond)
 			case "disabled":
@@ -333,7 +432,7 @@ func TestManagerObserveQuotaProbeKeepsCooldownWithoutReset(t *testing.T) {
 			if state := got.ModelStates["test-model"]; !state.Unavailable || !state.Quota.Exceeded {
 				t.Fatalf("model quota block released: %+v", state)
 			}
-			if test != "model-only quota block" && !got.Quota.Exceeded {
+			if !got.Quota.Exceeded {
 				t.Fatalf("auth quota block released: %+v", got.Quota)
 			}
 			if got.Quota.Signals["X-Codex-Limit-Reached"] != "false" {

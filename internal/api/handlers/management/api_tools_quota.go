@@ -183,9 +183,15 @@ func addClaudeProbeWindow(headers http.Header, prefix string, window *claudeProb
 		return false
 	}
 	if window.ResetsAt == nil {
-		// An unused window has not started yet and carries no reset. It has
-		// nothing to report, but it does not hide a constrained window either.
-		return used == 0
+		// An unused window has not started yet and carries no reset. Its zero
+		// utilization is recorded without a reset, which routing skips as an
+		// unusable window, so a probe whose windows are all unused still shows
+		// the account available.
+		if used != 0 {
+			return false
+		}
+		headers.Set(prefix+"Utilization", "0")
+		return true
 	}
 	resetAt, errReset := time.Parse(time.RFC3339Nano, *window.ResetsAt)
 	if errReset != nil || resetAt.Unix() <= 0 {

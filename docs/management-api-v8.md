@@ -202,19 +202,27 @@ in CPAMC after adding accounts or restarting to initialize accounts that have
 not yet served requests. Probes update observations without counting as model
 requests. A probe does not clear cooldowns, with one exception: when the
 credential sits in an active credential-level `credential_quota` cooldown (a usage
-limit `429` that blocks the whole account) and the probe shows quota left in every
-window it reports, the probe runs the same reset as
-`POST /v8/management/routing/cooldown/reset`. For Codex the probe must also report
-`limit_reached: false` and `allowed: true`; a probe whose body carries a malformed
-window never qualifies. Like the manual reset, this clears every cooldown on the
-credential, including non-quota model cooldowns (for example `transient_error` or
-`model_not_supported`) and forced cooldowns. The reset is skipped for disabled or
-terminally unauthorized credentials, for model-scoped quota blocks the probe
-cannot see, and when the credential changed while the probe was in flight. The
-probe response format is unchanged; the release shows up in `quota_blocked` and
-`cooldowns` of `GET /v8/management/credentials`. No background token consumption
-is generated: the strategy routes incoming work. It does not initiate traffic to
-spend a balance.
+limit `429` that blocks the whole account) and the probe reports at least one
+quota window and shows quota left in every window it reports, the probe runs the
+same reset as `POST /v8/management/routing/cooldown/reset`. A Claude window that
+has not started yet (utilization `0` without `resets_at`) counts as unused. For
+Codex the probe must also report `limit_reached: false` and `allowed: true`. A
+probe whose body carries a malformed window never qualifies; its observation
+carries the synthetic signal `X-Quota-Probe-Incomplete: true` in `quota.signals`
+of `GET /v8/management/credentials` until the next observation replaces it. Like
+the manual reset, this clears every cooldown on the credential, including
+model-scoped quota blocks held alongside the credential-level one, non-quota model
+cooldowns (for example `transient_error` or `model_not_supported`), and forced
+cooldowns. The reset is skipped for disabled or terminally unauthorized
+credentials, when the only quota block is model-scoped (the probe cannot see
+model-specific limits), and when the credential changed while the probe was in
+flight. With `upstream.codex.model-level-cooling` or
+`upstream.claude.model-level-cooling` enabled, usage-limit `429`s produce
+model-scoped blocks, so probes do not release them early. The probe response
+format is unchanged; the release shows up in `quota_blocked` and `cooldowns` of
+`GET /v8/management/credentials`. No background token consumption is generated:
+the strategy routes incoming work. It does not initiate traffic to spend a
+balance.
 
 For a local CPAMC build, copy its generated `dist/index.html` to the server's
 `static/management.html` and set `management.disable-auto-update-panel: true`

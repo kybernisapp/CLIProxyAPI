@@ -92,12 +92,13 @@
 - [x] write table tests for the helper, for both providers: available, limit reached, allowed=false, flags absent, one window at 100% / utilization 1.0, no windows, incomplete marker
 - [x] extend `TestQuotaProbeHeaders` with a body that has a valid primary and an invalid secondary window, and assert the marker is set
 - [x] run `go test ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...` - must pass before task 2
-- ➕ implementation notes: the marker is `coreauth.QuotaProbeIncompleteHeader`. `quotaProbeHeaders` sets it only next to usable signals, so a probe with nothing valid still yields no observation. `ObserveQuotaProbe` copies it into the observation explicitly, so `collectQuotaSignals` and generation responses never store it. A Claude window with utilization 0 and `resets_at: null` (an unused window that has not started) is treated as valid but unwritten, not incomplete; with utilization above 0 and no reset it marks the probe incomplete.
+- ➕ implementation notes: the marker is `coreauth.QuotaProbeIncompleteHeader`. `quotaProbeHeaders` sets it only next to usable signals, so a probe with nothing valid still yields no observation. `ObserveQuotaProbe` copies it into the observation explicitly, so `collectQuotaSignals` and generation responses never store it. A Claude window with utilization 0 and `resets_at: null` (an unused window that has not started) is valid, not incomplete; with utilization above 0 and no reset it marks the probe incomplete.
+- ➕ review fix: an unused Claude window is recorded as `Utilization: 0` without a reset (routing skips it as unusable), and `quotaProbeShowsAvailable` treats a Claude probe whose windows are all unused as available (`claudeProbeWindowsUnstarted`). Otherwise a weekly-limited Claude account after an early reset, with both windows not yet started, produced no observation and kept its cooldown.
 
 
 ### Task 2: Reset the quota cooldown from `ObserveQuotaProbe` in one critical section
 - [x] in `conductor_cooldown.go`, split `ResetQuota`:
-  - `resetQuotaLocked(ctx, auth, now)` runs with the mutation lock and `m.mu` held, and returns snapshot, models, the persist error and the cooldown-changed flag
+  - `resetQuotaLocked(ctx, auth, registeredModels, now)` runs with the mutation lock and `m.mu` held, and returns snapshot, models, the persist error and the cooldown-changed flag
   - a shared post-unlock helper does the registry projections, the cooldown store and the scheduler upsert
   - `ResetQuota` keeps its behavior and signature on top of the two
 - [x] in `ObserveQuotaProbe`, take `m.lockAuthMutation(base.ID)` before `m.mu.Lock()`, keep the existing identity/freshness checks and the observation merge, then compute `shouldReset` under the same locks:
@@ -116,6 +117,7 @@
   - `UpdatedAt` after `startedAt` does not reset
   - `Disabled`, `StatusDisabled` and unauthorized-failure credentials are not reset (disable after `Register`, assert the block exists before probing)
 - [x] the persist-error `warn` path is not unit-tested (`NewManager(nil, nil, nil)` has no store); state that in the test file comment
+- ➕ review fix: the persist-error path is tested with `mockFailingAuthStoreForResetQuota`, and a probe-path test checks the registry suspension, the cooldown store and the auth store save
 - [x] run `go test -race ./sdk/cliproxy/auth/...` - must pass before task 3
 - ➕ implementation notes: `registeredModels` (`modelsForRegisteredAuth`) is read before taking the locks in both `ResetQuota` and `ObserveQuotaProbe`, so no registry lock is taken under `m.mu`. The reset keeps the probe observation (`applyCooldownFields` touches only cooldown fields). The persist uses `context.Background()` because `ObserveQuotaProbe` has no context parameter.
 
@@ -138,7 +140,7 @@
 ## Technical Details
 - Lock order in `ObserveQuotaProbe`: `lockAuthMutation(base.ID)`, then `m.mu`. This matches `ResetQuota` and `markResult`, so it cannot deadlock against them.
 - Trigger, evaluated in that critical section on the current auth: `available(observation) && authLevelCredentialQuota(now) && notDisabled && !UpdatedAt.After(startedAt)`.
-- Incomplete-probe marker: a synthetic header produced only by `quotaProbeHeaders`. It is stored with the other signals; check that it does not change reserve or selector output, since they ignore unknown keys.
+- Incomplete-probe marker: a synthetic header produced only by `quotaProbeHeaders`. It is stored with the other signals; check that it does not change reserve or selector output, since they ignore unknown keys. Being a stored signal, it also shows up in `quota.signals` of `GET /v8/management/credentials`.
 - The probe response format is unchanged. The panel sees the effect through `quota_blocked` / `cooldowns` in `GET /v8/management/credentials` on its next refresh.
 
 ## Post-Completion
