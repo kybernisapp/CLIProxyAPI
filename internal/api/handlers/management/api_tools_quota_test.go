@@ -47,6 +47,37 @@ func TestQuotaProbeHeaders(t *testing.T) {
 		{name: "invalid window", provider: "codex", body: `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":0,"reset_at":1800000000}}}`},
 		{name: "missing reset", provider: "codex", body: `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}`},
 		{name: "unsupported provider", provider: "gemini", body: codexProbeFixture},
+		{name: "codex invalid secondary", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
+		{name: "codex null secondary", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":null}}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120",
+			}},
+		{name: "claude invalid seven day", provider: "claude",
+			body: `{"five_hour":{"utilization":0,"resets_at":"2027-01-01T00:00:00Z"},"seven_day":{"utilization":101,"resets_at":"2027-01-02T00:00:00Z"}}`,
+			want: map[string]string{
+				"Anthropic-Ratelimit-Unified-5h-Utilization": "0", "Anthropic-Ratelimit-Unified-5h-Reset": "1798761600",
+				coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
+		{name: "claude unused window without reset", provider: "claude",
+			body: `{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":10,"resets_at":"2027-01-02T00:00:00Z"}}`,
+			want: map[string]string{
+				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.1", "Anthropic-Ratelimit-Unified-7d-Reset": "1798848000",
+			}},
+		{name: "claude used window without reset", provider: "claude",
+			body: `{"five_hour":{"utilization":20,"resets_at":null},"seven_day":{"utilization":10,"resets_at":"2027-01-02T00:00:00Z"}}`,
+			want: map[string]string{
+				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.1", "Anthropic-Ratelimit-Unified-7d-Reset": "1798848000",
+				coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := quotaProbeHeaders(test.provider, []byte(test.body))

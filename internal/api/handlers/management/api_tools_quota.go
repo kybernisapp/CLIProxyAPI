@@ -77,6 +77,7 @@ func isQuotaProbeRequest(provider string, request *http.Request) bool {
 
 func quotaProbeHeaders(provider string, body []byte) http.Header {
 	headers := make(http.Header)
+	incomplete := false
 	switch provider {
 	case "codex":
 		var payload struct {
@@ -90,8 +91,9 @@ func quotaProbeHeaders(provider string, body []byte) http.Header {
 		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
 			return nil
 		}
-		addCodexProbeWindow(headers, "X-Codex-Primary-", payload.RateLimit.Primary)
-		addCodexProbeWindow(headers, "X-Codex-Secondary-", payload.RateLimit.Secondary)
+		validPrimary := addCodexProbeWindow(headers, "X-Codex-Primary-", payload.RateLimit.Primary)
+		validSecondary := addCodexProbeWindow(headers, "X-Codex-Secondary-", payload.RateLimit.Secondary)
+		incomplete = !validPrimary || !validSecondary
 		if payload.RateLimit.Allowed != nil {
 			headers.Set("X-Codex-Allowed", strconv.FormatBool(*payload.RateLimit.Allowed))
 		}
@@ -106,8 +108,15 @@ func quotaProbeHeaders(provider string, body []byte) http.Header {
 		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
 			return nil
 		}
-		addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-5h-", payload.FiveHour)
-		addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-7d-", payload.SevenDay)
+		validFiveHour := addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-5h-", payload.FiveHour)
+		validSevenDay := addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-7d-", payload.SevenDay)
+		incomplete = !validFiveHour || !validSevenDay
+	}
+	// A window present in the body but rejected by validation must not let the
+	// remaining windows read as the whole picture. The marker only accompanies
+	// usable signals: a probe without any yields no observation at all.
+	if incomplete && len(headers) != 0 {
+		headers.Set(coreauth.QuotaProbeIncompleteHeader, "true")
 	}
 	return headers
 }
@@ -119,15 +128,20 @@ type codexProbeWindow struct {
 	ResetAt           *json.Number `json:"reset_at"`
 }
 
-func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeWindow) {
-	if window == nil || window.UsedPercent == nil || window.LimitWindowSecond == nil {
-		return
+// addCodexProbeWindow writes a valid window as Codex quota headers. It reports
+// false when the window is present but invalid; an absent window is valid.
+func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeWindow) bool {
+	if window == nil {
+		return true
+	}
+	if window.UsedPercent == nil || window.LimitWindowSecond == nil {
+		return false
 	}
 	used, errUsed := window.UsedPercent.Float64()
 	seconds, errSeconds := window.LimitWindowSecond.Int64()
 	if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used > 100 ||
 		errSeconds != nil || seconds <= 0 || seconds%60 != 0 {
-		return
+		return false
 	}
 	hasReset := false
 	if window.ResetAt != nil {
@@ -143,10 +157,11 @@ func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeW
 		}
 	}
 	if !hasReset {
-		return
+		return false
 	}
 	headers.Set(prefix+"Used-Percent", strconv.FormatFloat(used, 'f', -1, 64))
 	headers.Set(prefix+"Window-Minutes", strconv.FormatInt(seconds/60, 10))
+	return true
 }
 
 type claudeProbeWindow struct {
@@ -154,16 +169,29 @@ type claudeProbeWindow struct {
 	ResetsAt    *string      `json:"resets_at"`
 }
 
-func addClaudeProbeWindow(headers http.Header, prefix string, window *claudeProbeWindow) {
-	if window == nil || window.Utilization == nil || window.ResetsAt == nil {
-		return
+// addClaudeProbeWindow writes a valid window as Claude quota headers. It reports
+// false when the window is present but invalid; an absent window is valid.
+func addClaudeProbeWindow(headers http.Header, prefix string, window *claudeProbeWindow) bool {
+	if window == nil {
+		return true
+	}
+	if window.Utilization == nil {
+		return false
 	}
 	used, errUsed := window.Utilization.Float64()
+	if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used > 100 {
+		return false
+	}
+	if window.ResetsAt == nil {
+		// An unused window has not started yet and carries no reset. It has
+		// nothing to report, but it does not hide a constrained window either.
+		return used == 0
+	}
 	resetAt, errReset := time.Parse(time.RFC3339Nano, *window.ResetsAt)
-	if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used > 100 ||
-		errReset != nil || resetAt.Unix() <= 0 {
-		return
+	if errReset != nil || resetAt.Unix() <= 0 {
+		return false
 	}
 	headers.Set(prefix+"Utilization", strconv.FormatFloat(used/100, 'f', -1, 64))
 	headers.Set(prefix+"Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	return true
 }

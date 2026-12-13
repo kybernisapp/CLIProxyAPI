@@ -86,12 +86,14 @@
 ## Implementation Steps
 
 ### Task 1: Add the "quota available" predicate for probe observations
-- [ ] in `internal/api/handlers/management/api_tools_quota.go`, when a Codex `primary_window`/`secondary_window` or a Claude `five_hour`/`seven_day` object is present in the body but fails validation, set a marker header (e.g. `X-Quota-Probe-Incomplete: true`) instead of only dropping it. Absent windows stay absent.
-- [ ] add an unexported helper in `sdk/cliproxy/auth/quota_probe.go`, `quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool`, that returns false on the incomplete marker and otherwise uses `subscriptionRemainingForAuth(&Auth{Provider: provider, Quota: q}, now)`. The result must be `ok && percent > 0`.
-- [ ] Codex additionally requires `X-Codex-Limit-Reached == "false"` and `X-Codex-Allowed == "true"` to be present
-- [ ] write table tests for the helper, for both providers: available, limit reached, allowed=false, flags absent, one window at 100% / utilization 1.0, no windows, incomplete marker
-- [ ] extend `TestQuotaProbeHeaders` with a body that has a valid primary and an invalid secondary window, and assert the marker is set
-- [ ] run `go test ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...` - must pass before task 2
+- [x] in `internal/api/handlers/management/api_tools_quota.go`, when a Codex `primary_window`/`secondary_window` or a Claude `five_hour`/`seven_day` object is present in the body but fails validation, set a marker header (e.g. `X-Quota-Probe-Incomplete: true`) instead of only dropping it. Absent windows stay absent.
+- [x] add an unexported helper in `sdk/cliproxy/auth/quota_probe.go`, `quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool`, that returns false on the incomplete marker and otherwise uses `subscriptionRemainingForAuth(&Auth{Provider: provider, Quota: q}, now)`. The result must be `ok && percent > 0`.
+- [x] Codex additionally requires `X-Codex-Limit-Reached == "false"` and `X-Codex-Allowed == "true"` to be present
+- [x] write table tests for the helper, for both providers: available, limit reached, allowed=false, flags absent, one window at 100% / utilization 1.0, no windows, incomplete marker
+- [x] extend `TestQuotaProbeHeaders` with a body that has a valid primary and an invalid secondary window, and assert the marker is set
+- [x] run `go test ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...` - must pass before task 2
+- ➕ implementation notes: the marker is `coreauth.QuotaProbeIncompleteHeader`. `quotaProbeHeaders` sets it only next to usable signals, so a probe with nothing valid still yields no observation. `ObserveQuotaProbe` copies it into the observation explicitly, so `collectQuotaSignals` and generation responses never store it. A Claude window with utilization 0 and `resets_at: null` (an unused window that has not started) is treated as valid but unwritten, not incomplete; with utilization above 0 and no reset it marks the probe incomplete.
+
 
 ### Task 2: Reset the quota cooldown from `ObserveQuotaProbe` in one critical section
 - [ ] in `conductor_cooldown.go`, split `ResetQuota`:
