@@ -1663,10 +1663,7 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	now := time.Now()
-	var snapshot *Auth
-	models := make([]string, 0)
 	registeredModels := modelsForRegisteredAuth(authID)
-	cooldownStateChanged := false
 
 	releaseMutation := m.lockAuthMutation(authID)
 	defer releaseMutation()
@@ -1676,7 +1673,32 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		m.mu.Unlock()
 		return nil, nil, nil
 	}
+	result := m.resetQuotaLocked(ctx, auth, registeredModels, now)
+	m.mu.Unlock()
+	releaseMutation()
 
+	m.finishQuotaReset(authID, result, now)
+	if result.errPersist != nil {
+		return nil, nil, result.errPersist
+	}
+	return result.snapshot, result.models, nil
+}
+
+// quotaResetResult carries what resetQuotaLocked produced for the post-unlock
+// refresh in finishQuotaReset.
+type quotaResetResult struct {
+	snapshot             *Auth
+	models               []string
+	errPersist           error
+	cooldownStateChanged bool
+}
+
+// resetQuotaLocked clears every model state and cooldown of auth and persists
+// it. The caller must hold the auth mutation lock and m.mu, and must call
+// finishQuotaReset after releasing them. registeredModels must be read before
+// taking the locks.
+func (m *Manager) resetQuotaLocked(ctx context.Context, auth *Auth, registeredModels []string, now time.Time) quotaResetResult {
+	models := make([]string, 0)
 	var cooldownRecordsBefore []CooldownStateRecord
 	trackCooldownState := m.cooldownStore != nil
 	if trackCooldownState {
@@ -1714,21 +1736,19 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 	auth.Generation++
 	auth.UpdatedAt = now
-	snapshot = auth.Clone()
+	result := quotaResetResult{snapshot: auth.Clone(), models: models}
 	if trackCooldownState {
 		cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-		cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		result.cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
 	}
-	errPersist := m.persistLocked(ctx, auth)
-	m.mu.Unlock()
-	releaseMutation()
+	result.errPersist = m.persistLocked(ctx, auth)
+	return result
+}
 
-	defer func() {
-		if cooldownStateChanged {
-			m.persistCooldownStates(context.Background())
-		}
-	}()
-
+// finishQuotaReset refreshes the registry projections, the scheduler and the
+// cooldown store after resetQuotaLocked. It must run without m.mu held.
+func (m *Manager) finishQuotaReset(authID string, result quotaResetResult, now time.Time) {
+	snapshot := result.snapshot
 	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(authID)
 	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
 	for _, sm := range supportedModels {
@@ -1743,10 +1763,9 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	if m.scheduler != nil && snapshot != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}
-	if errPersist != nil {
-		return nil, nil, errPersist
+	if result.cooldownStateChanged {
+		m.persistCooldownStates(context.Background())
 	}
-	return snapshot, models, nil
 }
 
 func modelsForRegisteredAuth(authID string) []string {

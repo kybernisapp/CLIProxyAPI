@@ -1,9 +1,12 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // QuotaProbeIncompleteHeader marks a usage probe whose body carried a quota
@@ -12,9 +15,17 @@ import (
 const QuotaProbeIncompleteHeader = "X-Quota-Probe-Incomplete"
 
 // ObserveQuotaProbe records a successful provider usage probe without treating it
-// as a generation result, resetting cooldowns, or persisting credential data.
-// startedAt must be captured before sending the probe: a response that arrives
-// late must not replace observations collected since that request began.
+// as a generation result. startedAt must be captured before sending the probe: a
+// response that arrives late must not replace observations collected since that
+// request began.
+//
+// When the probe shows quota left in every window it carries and the credential
+// sits in an active auth-level credential_quota cooldown, the probe runs the same
+// reset as Manager.ResetQuota, which also clears the credential's other model and
+// forced cooldowns. The check and the reset run in one critical section, and are
+// skipped for disabled or terminally unauthorized credentials and for credentials
+// that changed while the probe was in flight. Otherwise the probe only records
+// the observation and never persists credential data.
 func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt time.Time) bool {
 	if m == nil || base == nil || base.ID == "" || startedAt.IsZero() {
 		return false
@@ -32,6 +43,11 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 	if strings.EqualFold(strings.TrimSpace(headers.Get(QuotaProbeIncompleteHeader)), "true") {
 		observation.Signals[QuotaProbeIncompleteHeader] = "true"
 	}
+	registeredModels := modelsForRegisteredAuth(base.ID)
+	now := time.Now()
+
+	releaseMutation := m.lockAuthMutation(base.ID)
+	defer releaseMutation()
 	m.mu.Lock()
 	current := m.auths[base.ID]
 	if current == nil || current.RegistrationEpoch != base.RegistrationEpoch ||
@@ -41,12 +57,31 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 		m.mu.Unlock()
 		return false
 	}
+	shouldReset := quotaProbeShowsAvailable(provider, observation, now) &&
+		current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) &&
+		!current.Disabled && current.Status != StatusDisabled && !hasUnauthorizedAuthFailure(current) &&
+		!current.UpdatedAt.After(startedAt)
 	current.Quota = mergeQuotaObservation(current.Quota, observation)
 	current.Generation++
-	snapshot := current.Clone()
+	if !shouldReset {
+		snapshot := current.Clone()
+		m.mu.Unlock()
+		releaseMutation()
+		if m.scheduler != nil {
+			m.scheduler.upsertAuthResult(snapshot, nil, true)
+		}
+		return true
+	}
+	result := m.resetQuotaLocked(context.Background(), current, registeredModels, now)
 	m.mu.Unlock()
-	if m.scheduler != nil {
-		m.scheduler.upsertAuthResult(snapshot, nil, true)
+	releaseMutation()
+
+	m.finishQuotaReset(base.ID, result, now)
+	log.WithFields(log.Fields{"auth_id": base.ID, "provider": provider, "models": result.models}).
+		Info("usage probe shows quota available; released credential quota cooldown")
+	if result.errPersist != nil {
+		log.WithFields(log.Fields{"auth_id": base.ID, "provider": provider}).
+			Warnf("persist credential after probe quota reset failed: %v", result.errPersist)
 	}
 	return true
 }

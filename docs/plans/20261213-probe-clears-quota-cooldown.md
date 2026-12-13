@@ -96,18 +96,18 @@
 
 
 ### Task 2: Reset the quota cooldown from `ObserveQuotaProbe` in one critical section
-- [ ] in `conductor_cooldown.go`, split `ResetQuota`:
+- [x] in `conductor_cooldown.go`, split `ResetQuota`:
   - `resetQuotaLocked(ctx, auth, now)` runs with the mutation lock and `m.mu` held, and returns snapshot, models, the persist error and the cooldown-changed flag
   - a shared post-unlock helper does the registry projections, the cooldown store and the scheduler upsert
   - `ResetQuota` keeps its behavior and signature on top of the two
-- [ ] in `ObserveQuotaProbe`, take `m.lockAuthMutation(base.ID)` before `m.mu.Lock()`, keep the existing identity/freshness checks and the observation merge, then compute `shouldReset` under the same locks:
+- [x] in `ObserveQuotaProbe`, take `m.lockAuthMutation(base.ID)` before `m.mu.Lock()`, keep the existing identity/freshness checks and the observation merge, then compute `shouldReset` under the same locks:
   - `quotaProbeShowsAvailable(provider, observation, now)`
   - auth-level `Quota.Exceeded && Quota.Reason == "credential_quota" && Quota.NextRecoverAt.After(now)`
   - `!Disabled && Status != StatusDisabled && !hasUnauthorizedAuthFailure(current)`
   - `!UpdatedAt.After(startedAt)`, a conservative pre-filter that also skips when a token refresh landed during the probe
-- [ ] when `shouldReset`, call `resetQuotaLocked` in that critical section, then run the post-unlock helper instead of the plain scheduler upsert. Log one info line (auth id, provider, released models). Log a persist error at `warn`; the function still returns true.
-- [ ] update the doc comment of `ObserveQuotaProbe` to describe the conditional reset
-- [ ] tests (fixtures: after `Register`, set `manager.auths[id].UpdatedAt` and `Quota.ObservedAt` to fixed times before `startedAt`, set `NextRecoverAt` relative to `time.Now()`, use a unique auth id per test):
+- [x] when `shouldReset`, call `resetQuotaLocked` in that critical section, then run the post-unlock helper instead of the plain scheduler upsert. Log one info line (auth id, provider, released models). Log a persist error at `warn`; the function still returns true.
+- [x] update the doc comment of `ObserveQuotaProbe` to describe the conditional reset
+- [x] tests (fixtures: after `Register`, set `manager.auths[id].UpdatedAt` and `Quota.ObservedAt` to fixed times before `startedAt`, set `NextRecoverAt` relative to `time.Now()`, use a unique auth id per test):
   - adjust `TestManagerObserveQuotaProbePreservesRuntimeState` by adding `X-Codex-Limit-Reached: true` to the headers and expected signals, and pinning `UpdatedAt`, so only the predicate blocks the reset
   - available Codex probe on a `credential_quota`-blocked credential clears auth and model cooldowns (`Quota.Exceeded` false, `Unavailable` false, `NextRetryAfter` zero)
   - Claude variant of the clearing case
@@ -115,8 +115,9 @@
   - a model-only `quota` block without an auth-level `credential_quota` is not reset
   - `UpdatedAt` after `startedAt` does not reset
   - `Disabled`, `StatusDisabled` and unauthorized-failure credentials are not reset (disable after `Register`, assert the block exists before probing)
-- [ ] the persist-error `warn` path is not unit-tested (`NewManager(nil, nil, nil)` has no store); state that in the test file comment
-- [ ] run `go test -race ./sdk/cliproxy/auth/...` - must pass before task 3
+- [x] the persist-error `warn` path is not unit-tested (`NewManager(nil, nil, nil)` has no store); state that in the test file comment
+- [x] run `go test -race ./sdk/cliproxy/auth/...` - must pass before task 3
+- ➕ implementation notes: `registeredModels` (`modelsForRegisteredAuth`) is read before taking the locks in both `ResetQuota` and `ObserveQuotaProbe`, so no registry lock is taken under `m.mu`. The reset keeps the probe observation (`applyCooldownFields` touches only cooldown fields). The persist uses `context.Background()` because `ObserveQuotaProbe` has no context parameter.
 
 ### Task 3: Cover the management API path
 - [ ] in `api_tools_quota_test.go`, extract `newCodexUsageTLSServer(t, body string)`. It handles the `http.DefaultTransport` swap and cleanup. Make the existing test use it, and do not use `t.Parallel`.
