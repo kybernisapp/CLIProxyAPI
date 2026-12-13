@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -164,6 +166,11 @@ func TestQuotaProbeShowsAvailable(t *testing.T) {
 			signals: codex(map[string]string{QuotaProbeAdditionalLimitReachedHeader: "true"})},
 		{name: "codex primary only", provider: "codex", want: true,
 			signals: codex(nil, "X-Codex-Secondary-Used-Percent", "X-Codex-Secondary-Reset-At")},
+		// A window routing skips for its reset may still be exhausted.
+		{name: "codex exhausted window with millisecond reset", provider: "codex",
+			signals: codex(map[string]string{"X-Codex-Secondary-Used-Percent": "100", "X-Codex-Secondary-Reset-At": "1700003600000"})},
+		{name: "codex window with expired reset", provider: "codex",
+			signals: codex(map[string]string{"X-Codex-Secondary-Reset-At": "1699990000"})},
 		{name: "claude available", provider: "claude", signals: claude(nil), want: true},
 		{name: "claude window exhausted", provider: "claude", signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "1"})},
 		{name: "claude no windows", provider: "claude", signals: claude(nil,
@@ -172,6 +179,10 @@ func TestQuotaProbeShowsAvailable(t *testing.T) {
 		{name: "claude incomplete", provider: "claude", signals: claude(incomplete)},
 		{name: "claude seven day only", provider: "claude", want: true,
 			signals: claude(nil, "Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset")},
+		{name: "claude exhausted window with expired reset", provider: "claude",
+			signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "1", "Anthropic-Ratelimit-Unified-7d-Reset": "1699990000"})},
+		{name: "claude window with unparseable reset", provider: "claude",
+			signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Reset": "soon"})},
 		{name: "claude windows unstarted", provider: "claude", want: true,
 			signals: claude(map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "0"},
 				"Anthropic-Ratelimit-Unified-5h-Reset", "Anthropic-Ratelimit-Unified-7d-Reset")},
@@ -445,11 +456,34 @@ func TestManagerObserveQuotaProbeKeepsCooldownWithoutReset(t *testing.T) {
 }
 
 func TestManagerObserveQuotaProbeKeepsCooldownCausedOutsideProbe(t *testing.T) {
+	claudeFiveHourOnly := availableProbeHeaders("claude")
+	claudeFiveHourOnly.Del("Anthropic-Ratelimit-Unified-7d-Utilization")
+	claudeFiveHourOnly.Del("Anthropic-Ratelimit-Unified-7d-Reset")
+	claudeSevenDayOnly := availableProbeHeaders("claude")
+	claudeSevenDayOnly.Del("Anthropic-Ratelimit-Unified-5h-Utilization")
+	claudeSevenDayOnly.Del("Anthropic-Ratelimit-Unified-5h-Reset")
+	causeUntil := time.Now().Add(time.Hour)
 	for _, test := range []struct {
 		name, provider string
 		lastError      *Error
+		cause          quotaProbeCause
 		signals        map[string]string
+		headers        http.Header
 	}{
+		// The mark outlives a later error that replaced LastError.
+		{name: "codex account quota mark", provider: "codex", cause: quotaProbeCause{hiddenUntil: causeUntil},
+			lastError: &Error{Code: "transient_error", HTTPStatus: 502}},
+		// The mark outlives a longer rejection that replaced the cooldown signals.
+		{name: "claude model family mark", provider: "claude", cause: quotaProbeCause{hiddenUntil: causeUntil},
+			signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-Status":    "rejected",
+				"Anthropic-Ratelimit-Unified-7d-Status": "rejected",
+			}},
+		{name: "claude seven day mark missing from probe", provider: "claude", headers: claudeFiveHourOnly,
+			cause: quotaProbeCause{claude7dUntil: causeUntil}, signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-Status":    "rejected",
+				"Anthropic-Ratelimit-Unified-5h-Status": "rejected",
+			}},
 		{name: "codex insufficient quota", provider: "codex",
 			lastError: &Error{HTTPStatus: 429, Message: `{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}`}},
 		{name: "codex credit balance exhausted", provider: "codex",
@@ -466,6 +500,17 @@ func TestManagerObserveQuotaProbeKeepsCooldownCausedOutsideProbe(t *testing.T) {
 			"Anthropic-Ratelimit-Unified-Status":         "rejected",
 			"Anthropic-Ratelimit-Unified-7d_opus-Status": "rejected",
 		}},
+		// A rejected shared window the probe leaves out may still be exhausted.
+		{name: "claude rejected seven day missing from probe", provider: "claude", headers: claudeFiveHourOnly,
+			signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-Status":    "rejected",
+				"Anthropic-Ratelimit-Unified-7d-Status": "rejected",
+			}},
+		{name: "claude five hour claim missing from probe", provider: "claude", headers: claudeSevenDayOnly,
+			signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-Status":               "rejected",
+				"Anthropic-Ratelimit-Unified-Representative-Claim": "five_hour",
+			}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			manager := NewManager(nil, nil, nil)
@@ -475,8 +520,13 @@ func TestManagerObserveQuotaProbeKeepsCooldownCausedOutsideProbe(t *testing.T) {
 			if test.lastError != nil {
 				current.LastError = test.lastError
 			}
+			current.credQuotaProbeCause = test.cause
 			current.Quota.cooldownSignals = test.signals
-			if !manager.ObserveQuotaProbe(base, availableProbeHeaders(test.provider), startedAt) {
+			headers := test.headers
+			if headers == nil {
+				headers = availableProbeHeaders(test.provider)
+			}
+			if !manager.ObserveQuotaProbe(base, headers, startedAt) {
 				t.Fatal("expected observation to be recorded")
 			}
 			got, _ := manager.GetByID(base.ID)
@@ -508,4 +558,353 @@ func TestManagerObserveQuotaProbeResetsClaudeSharedWindowRejection(t *testing.T)
 func hasActiveModelQuotaBlock(auth *Auth) bool {
 	state := auth.ModelStates["test-model"]
 	return state != nil && state.Unavailable && state.Quota.Exceeded
+}
+
+// TestManagerObserveQuotaProbeAfterLaterModelError arms a Codex block, lets a
+// later 502 on another model replace LastError, and probes the live manager, a
+// restarted one restored from the cooldown store, and one after a credential
+// reload. An account-wide quota block must survive all three.
+func TestManagerObserveQuotaProbeAfterLaterModelError(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		cause   *Error
+		release bool
+	}{
+		{name: "account quota kept", cause: &Error{HTTPStatus: http.StatusTooManyRequests,
+			Message: `{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}`}},
+		{name: "usage limit released", release: true,
+			cause: &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "usage limit reached"}},
+	} {
+		for _, via := range []string{"live", "restart", "reload"} {
+			t.Run(test.name+" "+via, func(t *testing.T) {
+				withQuotaCooldownEnabled(t)
+				ctx := context.Background()
+				authID := "probe-later-error-" + strings.ReplaceAll(test.name+" "+via, " ", "-")
+				newAuth := func() *Auth {
+					return &Auth{ID: authID, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"access_token": "token"}}
+				}
+				manager := NewManager(nil, nil, nil)
+				if _, errRegister := manager.Register(ctx, newAuth()); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				for _, model := range []string{"model-a", "model-b"} {
+					manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: model, Success: true})
+				}
+				retry := 48 * time.Hour
+				manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: "model-a",
+					Error: test.cause, RetryAfter: &retry, CredentialScope: true})
+				// An in-flight request on another model fails after the block was
+				// armed and replaces LastError.
+				manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: "model-b",
+					Error: &Error{Code: "transient_error", HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}})
+				switch via {
+				case "restart":
+					store := NewFileCooldownStateStore(t.TempDir())
+					if errSave := store.Save(ctx, manager.cooldownStateRecordsSnapshot()); errSave != nil {
+						t.Fatal(errSave)
+					}
+					manager = NewManager(nil, nil, nil)
+					if _, errRegister := manager.Register(ctx, newAuth()); errRegister != nil {
+						t.Fatal(errRegister)
+					}
+					manager.SetCooldownStateStore(store)
+					if errRestore := manager.RestoreCooldownStates(ctx); errRestore != nil {
+						t.Fatal(errRestore)
+					}
+				case "reload":
+					// A fresh snapshot of the credential carries no runtime state.
+					if _, errUpdate := manager.Update(ctx, newAuth()); errUpdate != nil {
+						t.Fatal(errUpdate)
+					}
+				}
+				current := manager.auths[authID]
+				// The reload carries no LastError; elsewhere it is the later 502.
+				if quotaErrorHiddenFromProbe(current.LastError) || (via != "reload" && current.LastError.HTTPStatus != http.StatusBadGateway) {
+					t.Fatalf("fixture LastError = %+v, want one that hides the account quota cause", current.LastError)
+				}
+				if !current.Quota.Exceeded || current.Quota.Reason != "credential_quota" || !current.Quota.NextRecoverAt.After(time.Now()) {
+					t.Fatalf("fixture has no active credential_quota block: %+v", current.Quota)
+				}
+				startedAt := time.Now().Add(-time.Second)
+				current.UpdatedAt = startedAt.Add(-time.Hour)
+				current.Quota.ObservedAt = startedAt.Add(-time.Hour)
+				if !manager.ObserveQuotaProbe(current.Clone(), availableProbeHeaders("codex"), startedAt) {
+					t.Fatal("expected observation to be recorded")
+				}
+				if test.release {
+					assertQuotaCooldownCleared(t, manager, authID)
+					return
+				}
+				got, _ := manager.GetByID(authID)
+				if !got.Quota.Exceeded || got.Quota.Reason != "credential_quota" {
+					t.Fatalf("probe released an account quota block after a later error: %+v", got.Quota)
+				}
+			})
+		}
+	}
+}
+
+func TestNoteCredentialQuotaProbeCause(t *testing.T) {
+	billing := &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":"credit_balance_exhausted"}}`}
+	usage := &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached"}
+	now := time.Now()
+	day, threeDays := now.Add(24*time.Hour), now.Add(72*time.Hour)
+	auth := &Auth{Provider: "codex"}
+	noteCredentialQuotaProbeCause(auth, billing, nil, day, false)
+	if !auth.credQuotaProbeCause.hiddenUntil.Equal(day) {
+		t.Fatalf("account quota error marked the block until %v, want %v", auth.credQuotaProbeCause.hiddenUntil, day)
+	}
+	noteCredentialQuotaProbeCause(auth, usage, nil, threeDays, true)
+	if !auth.credQuotaProbeCause.hiddenUntil.Equal(day) {
+		t.Fatalf("a later usage limit moved the mark of the still active block to %v, want %v", auth.credQuotaProbeCause.hiddenUntil, day)
+	}
+	noteCredentialQuotaProbeCause(auth, usage, nil, threeDays, false)
+	if !auth.credQuotaProbeCause.isZero() {
+		t.Fatalf("a new block kept the mark of an expired one: %+v", auth.credQuotaProbeCause)
+	}
+
+	claude := &Auth{Provider: "claude"}
+	noteCredentialQuotaProbeCause(claude, billing, nil, day, false)
+	if !claude.credQuotaProbeCause.isZero() {
+		t.Fatalf("a Claude block got a cause from a Codex error code: %+v", claude.credQuotaProbeCause)
+	}
+	noteCredentialQuotaProbeCause(claude, usage, map[string]string{
+		"Anthropic-Ratelimit-Unified-Status":               "rejected",
+		"Anthropic-Ratelimit-Unified-Representative-Claim": "seven_day_opus",
+	}, day, false)
+	noteCredentialQuotaProbeCause(claude, usage, map[string]string{
+		"Anthropic-Ratelimit-Unified-Status":               "rejected",
+		"Anthropic-Ratelimit-Unified-5h-Status":            "rejected",
+		"Anthropic-Ratelimit-Unified-Representative-Claim": "seven_day",
+	}, threeDays, true)
+	// Each requirement keeps the deadline of its own cause.
+	want := quotaProbeCause{hiddenUntil: day, claude5hUntil: threeDays, claude7dUntil: threeDays}
+	if !claude.credQuotaProbeCause.equal(want) {
+		t.Fatalf("overlapping Claude rejections = %+v, want %+v", claude.credQuotaProbeCause, want)
+	}
+	if got := claude.credQuotaProbeCause.claudeWindowsAt(day.Add(time.Hour)); len(got) != 2 {
+		t.Fatalf("shared windows after the model-family limit ended = %v, want 5h and 7d", got)
+	}
+}
+
+// TestManagerObserveQuotaProbeClaudeOverlappingRejections arms a Claude block
+// with a 24-hour model-family rejection; a 72-hour shared seven_day rejection
+// then replaces the cooldown signals. A healthy probe of the shared windows must
+// keep the block while the model-family limit lasts, and release it once that
+// limit has ended.
+func TestManagerObserveQuotaProbeClaudeOverlappingRejections(t *testing.T) {
+	for _, familyEnded := range []bool{false, true} {
+		t.Run("model family ended "+strconv.FormatBool(familyEnded), func(t *testing.T) {
+			withQuotaCooldownEnabled(t)
+			manager := NewManager(nil, nil, nil)
+			authID := "probe-claude-overlapping-rejections-" + strconv.FormatBool(familyEnded)
+			if _, errRegister := manager.Register(context.Background(), &Auth{
+				ID: authID, Provider: "claude", Status: StatusActive, Metadata: map[string]any{"access_token": "token"},
+			}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			manager.MarkResult(context.Background(), Result{AuthID: authID, Provider: "claude", Model: "test-model", Success: true})
+			reject := func(retry time.Duration, headers http.Header) {
+				ctx := internallogging.WithResponseHeadersHolder(context.Background())
+				internallogging.SetResponseHeaders(ctx, headers)
+				manager.MarkResult(ctx, Result{AuthID: authID, Provider: "claude", Model: "test-model", RetryAfter: &retry,
+					CredentialScope: true, Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate limited"}})
+			}
+			armedAt := time.Now()
+			reject(24*time.Hour, http.Header{
+				"Anthropic-Ratelimit-Unified-Status":               {"rejected"},
+				"Anthropic-Ratelimit-Unified-Representative-Claim": {"seven_day_opus"},
+			})
+			reject(72*time.Hour, http.Header{
+				"Anthropic-Ratelimit-Unified-Status":               {"rejected"},
+				"Anthropic-Ratelimit-Unified-7d-Status":            {"rejected"},
+				"Anthropic-Ratelimit-Unified-Representative-Claim": {"seven_day"},
+			})
+			current := manager.auths[authID]
+			if claim := quotaSignal(current.Quota.cooldownSignals, "Anthropic-Ratelimit-Unified-Representative-Claim"); claim != "seven_day" {
+				t.Fatalf("fixture cooldown signals kept claim %q, want the later seven_day rejection", claim)
+			}
+			if !current.Quota.Exceeded || current.Quota.Reason != "credential_quota" {
+				t.Fatalf("fixture has no credential_quota block: %+v", current.Quota)
+			}
+			cause := current.credQuotaProbeCause
+			assertNearTime(t, "model-family deadline", cause.hiddenUntil, armedAt.Add(24*time.Hour))
+			assertNearTime(t, "seven_day deadline", cause.claude7dUntil, armedAt.Add(72*time.Hour))
+			if familyEnded {
+				current.credQuotaProbeCause.hiddenUntil = time.Now().Add(-time.Second)
+			}
+			startedAt := time.Now().Add(-time.Second)
+			current.UpdatedAt = startedAt.Add(-time.Hour)
+			current.Quota.ObservedAt = startedAt.Add(-time.Hour)
+			if !manager.ObserveQuotaProbe(current.Clone(), availableProbeHeaders("claude"), startedAt) {
+				t.Fatal("expected observation to be recorded")
+			}
+			if familyEnded {
+				assertQuotaCooldownCleared(t, manager, authID)
+				return
+			}
+			got, _ := manager.GetByID(authID)
+			if !got.Quota.Exceeded || got.Quota.Reason != "credential_quota" {
+				t.Fatalf("probe released a block whose model-family rejection is still active: %+v", got.Quota)
+			}
+		})
+	}
+}
+
+// TestManagerObserveQuotaProbeReleasesAfterAccountQuotaEnds arms a Codex block
+// with a 72-hour usage limit; a 24-hour billing error then becomes LastError.
+// Once the billing limit has ended, a healthy probe releases the block, also
+// after a restart restored it from the cooldown store.
+func TestManagerObserveQuotaProbeReleasesAfterAccountQuotaEnds(t *testing.T) {
+	for _, via := range []string{"live", "restart"} {
+		t.Run(via, func(t *testing.T) {
+			withQuotaCooldownEnabled(t)
+			ctx := context.Background()
+			authID := "probe-account-quota-ended-" + via
+			newAuth := func() *Auth {
+				return &Auth{ID: authID, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"access_token": "token"}}
+			}
+			manager := NewManager(nil, nil, nil)
+			if _, errRegister := manager.Register(ctx, newAuth()); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: "model-a", Success: true})
+			usageRetry, billingRetry := 72*time.Hour, 24*time.Hour
+			armedAt := time.Now()
+			manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: "model-a", RetryAfter: &usageRetry, CredentialScope: true,
+				Error: &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "usage limit reached"}})
+			manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: "model-a", RetryAfter: &billingRetry, CredentialScope: true,
+				Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}`}})
+			current := manager.auths[authID]
+			if !quotaErrorHiddenFromProbe(current.LastError) {
+				t.Fatalf("fixture LastError = %+v, want the billing error", current.LastError)
+			}
+			assertNearTime(t, "block deadline", current.Quota.NextRecoverAt, armedAt.Add(usageRetry))
+			assertNearTime(t, "billing deadline", current.credQuotaProbeCause.hiddenUntil, armedAt.Add(billingRetry))
+			current.credQuotaProbeCause.hiddenUntil = time.Now().Add(-time.Second)
+			if via == "restart" {
+				store := NewFileCooldownStateStore(t.TempDir())
+				if errSave := store.Save(ctx, manager.cooldownStateRecordsSnapshot()); errSave != nil {
+					t.Fatal(errSave)
+				}
+				manager = NewManager(nil, nil, nil)
+				if _, errRegister := manager.Register(ctx, newAuth()); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				manager.SetCooldownStateStore(store)
+				if errRestore := manager.RestoreCooldownStates(ctx); errRestore != nil {
+					t.Fatal(errRestore)
+				}
+				current = manager.auths[authID]
+				if !quotaErrorHiddenFromProbe(current.LastError) || !current.Quota.Exceeded || current.Quota.Reason != "credential_quota" {
+					t.Fatalf("restored fixture lost its block or billing LastError: quota=%+v err=%+v", current.Quota, current.LastError)
+				}
+			}
+			startedAt := time.Now().Add(-time.Second)
+			current.UpdatedAt = startedAt.Add(-time.Hour)
+			current.Quota.ObservedAt = startedAt.Add(-time.Hour)
+			if !manager.ObserveQuotaProbe(current.Clone(), availableProbeHeaders("codex"), startedAt) {
+				t.Fatal("expected observation to be recorded")
+			}
+			assertQuotaCooldownCleared(t, manager, authID)
+		})
+	}
+}
+
+// TestManagerObserveQuotaProbeKeepsAdoptedAccountQuotaBlock registers a Codex
+// credential that already carries an active credential_quota block; a later 502
+// on another model then replaces LastError. A block the credential carried in
+// from an account-wide quota error must survive a healthy probe.
+func TestManagerObserveQuotaProbeKeepsAdoptedAccountQuotaBlock(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		lastError *Error
+		release   bool
+	}{
+		{name: "account quota kept", lastError: &Error{HTTPStatus: http.StatusTooManyRequests,
+			Message: `{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}`}},
+		{name: "usage limit released", release: true,
+			lastError: &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "usage limit reached"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			withQuotaCooldownEnabled(t)
+			ctx := context.Background()
+			manager := NewManager(nil, nil, nil)
+			authID := "probe-adopted-" + strings.ReplaceAll(test.name, " ", "-")
+			recoverAt := time.Now().Add(48 * time.Hour)
+			if _, errRegister := manager.Register(ctx, &Auth{
+				ID: authID, Provider: "codex", Status: StatusError, Unavailable: true, NextRetryAfter: recoverAt,
+				Metadata: map[string]any{"access_token": "token"}, LastError: test.lastError,
+				Quota: QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: recoverAt},
+			}); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			manager.MarkResult(ctx, Result{AuthID: authID, Provider: "codex", Model: "model-b",
+				Error: &Error{Code: "transient_error", HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}})
+			current := manager.auths[authID]
+			if current.LastError == nil || current.LastError.HTTPStatus != http.StatusBadGateway {
+				t.Fatalf("fixture LastError = %+v, want the later 502", current.LastError)
+			}
+			if !current.Quota.Exceeded || current.Quota.Reason != "credential_quota" || !current.Quota.NextRecoverAt.After(time.Now()) {
+				t.Fatalf("fixture has no active credential_quota block: %+v", current.Quota)
+			}
+			startedAt := time.Now().Add(-time.Second)
+			current.UpdatedAt = startedAt.Add(-time.Hour)
+			current.Quota.ObservedAt = startedAt.Add(-time.Hour)
+			if !manager.ObserveQuotaProbe(current.Clone(), availableProbeHeaders("codex"), startedAt) {
+				t.Fatal("expected observation to be recorded")
+			}
+			if test.release {
+				assertQuotaCooldownCleared(t, manager, authID)
+				return
+			}
+			got, _ := manager.GetByID(authID)
+			if !got.Quota.Exceeded || got.Quota.Reason != "credential_quota" {
+				t.Fatalf("probe released an adopted account quota block after a later error: %+v", got.Quota)
+			}
+		})
+	}
+}
+
+func assertNearTime(t *testing.T, name string, got, want time.Time) {
+	t.Helper()
+	if diff := got.Sub(want); diff < -time.Minute || diff > time.Minute {
+		t.Fatalf("%s = %v, want about %v", name, got, want)
+	}
+}
+
+func TestManagerObserveQuotaProbeChecksExpiryUnderLocks(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	startedAt := time.Now().Add(-time.Second)
+	base := registerQuotaBlockedAuth(t, manager, "probe-expiry-under-locks", "codex", startedAt)
+	otherRetry := time.Now().Add(10 * time.Minute)
+	manager.auths[base.ID].ModelStates["other-model"] = &ModelState{
+		Status: StatusError, Unavailable: true, NextRetryAfter: otherRetry,
+		LastError: &Error{Code: "transient_error", HTTPStatus: http.StatusBadGateway},
+	}
+	release := manager.lockAuthMutation(base.ID)
+	waiting := manager.metadataPersistPreempt(base.ID)
+	done := make(chan bool)
+	go func() { done <- manager.ObserveQuotaProbe(base, availableProbeHeaders("codex"), startedAt) }()
+	for {
+		waiting.mu.Lock()
+		waiters := waiting.waiters
+		waiting.mu.Unlock()
+		if waiters > 0 {
+			break
+		}
+		runtime.Gosched()
+	}
+	// The block expires while the probe waits for the mutation lock.
+	manager.mu.Lock()
+	manager.auths[base.ID].Quota.NextRecoverAt = time.Now()
+	manager.mu.Unlock()
+	release()
+	if !<-done {
+		t.Fatal("expected observation to be recorded")
+	}
+	got, _ := manager.GetByID(base.ID)
+	if state := got.ModelStates["other-model"]; !state.Unavailable || !state.NextRetryAfter.Equal(otherRetry) {
+		t.Fatalf("probe reset the cooldowns of a credential whose quota block had expired: %+v", state)
+	}
 }

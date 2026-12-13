@@ -587,7 +587,13 @@ func TestAntigravityColdStart_RefreshesExpiredTokenUsingAuthProxy(t *testing.T) 
 
 	// 3. Start auto-refresh and verify executor receives refresh with proxy_url
 	svc.coreManager.StartAutoRefresh(ctx, 10*time.Millisecond)
-	defer svc.coreManager.StopAutoRefresh()
+	// Wait for in-flight refreshes: one still persisting the refreshed
+	// credential into authDir would race the TempDir cleanup.
+	defer func() {
+		if errStop := svc.coreManager.StopAutoRefreshContext(context.Background()); errStop != nil {
+			t.Errorf("stop auto refresh: %v", errStop)
+		}
+	}()
 
 	// Poll until refresh is called (should be immediate since expired)
 	for start := time.Now(); refreshCalls.Load() == 0 && time.Since(start) < 2*time.Second; {

@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -71,11 +71,64 @@ func TestQuotaProbeHeaders(t *testing.T) {
 				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeAdditionalLimitReachedHeader: "true",
 			}},
 		{name: "codex additional limit available", provider: "codex",
-			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":true,"limit_reached":false}},{"limit_name":"other","rate_limit":null}]}`,
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":true,"limit_reached":false}}]}`,
 			want: map[string]string{
 				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
 				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
 				"X-Codex-Primary-Reset-After-Seconds": "120",
+			}},
+		{name: "codex additional limits null", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":null}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120",
+			}},
+		{name: "codex additional limit without rate limit", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":true,"limit_reached":false}},{"limit_name":"other","rate_limit":null}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
+		{name: "codex additional limit without flags", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{}}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
+		{name: "codex additional limit with one flag", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":true}}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
+		// A lone flag still reports the rejection it states.
+		{name: "codex additional limit only disallowed", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":false}}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+				coreauth.QuotaProbeAdditionalLimitReachedHeader: "true",
+			}},
+		{name: "codex additional limit only reached", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"limit_reached":true}}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+				coreauth.QuotaProbeAdditionalLimitReachedHeader: "true",
+			}},
+		{name: "codex additional limit reached beside incomplete entry", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"other","rate_limit":{}},{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":false,"limit_reached":true}}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+				coreauth.QuotaProbeAdditionalLimitReachedHeader: "true",
 			}},
 		{name: "codex additional limits malformed", provider: "codex",
 			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":{"GPT-5.3-Codex-Spark":{"limit_reached":true}}}`,

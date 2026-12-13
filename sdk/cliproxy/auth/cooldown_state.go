@@ -47,6 +47,18 @@ type CooldownStateRecord struct {
 	// CredQuotaForceCooldownUntil persists auth-level credential_quota force provenance
 	// independently from model-less auth ForceCooldownUntil when both coexist on an auth.
 	CredQuotaForceCooldownUntil time.Time `json:"cred_quota_force_cooldown_until,omitempty"`
+	// CredQuotaProbeHiddenUntil persists the deadline of a limit no usage probe
+	// reports (a Codex account-wide quota error, a Claude model-family or overage
+	// rejection) that armed or extended the auth-level credential_quota block, so
+	// a later error that replaced LastError cannot let a probe release it after a
+	// restart before that limit ends.
+	CredQuotaProbeHiddenUntil time.Time `json:"cred_quota_probe_hidden_until,omitempty"`
+	// CredQuotaProbeClaude5hUntil and CredQuotaProbeClaude7dUntil persist the
+	// deadlines of Claude rejections of the auth-level credential_quota block
+	// that named that shared window; until then a usage probe must report the
+	// window before it may release the block.
+	CredQuotaProbeClaude5hUntil time.Time `json:"cred_quota_probe_claude_5h_until,omitempty"`
+	CredQuotaProbeClaude7dUntil time.Time `json:"cred_quota_probe_claude_7d_until,omitempty"`
 	// IndependentForceCooldownUntil persists the exact ErrorCodeForceCooldown deadline
 	// for IndependentState beneath a credential_quota wrap.
 	IndependentForceCooldownUntil time.Time `json:"independent_force_cooldown_until,omitempty"`

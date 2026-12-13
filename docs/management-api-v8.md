@@ -212,9 +212,14 @@ no entry of `additional_rate_limits` may report `limit_reached: true` or
 Spark) blocks the whole credential like the main one, so a reached additional
 limit keeps the cooldown and its observation carries
 `X-Codex-Additional-Limit-Reached: true`. A probe whose body carries a malformed
-window or `additional_rate_limits` list never qualifies; its observation
+window, an `additional_rate_limits` list that is not an array, or an entry
+without a `rate_limit` carrying both flags never qualifies (a lone
+`allowed: false` or `limit_reached: true` still sets
+`X-Codex-Additional-Limit-Reached: true`); its observation
 carries the synthetic signal `X-Quota-Probe-Incomplete: true` in `quota.signals`
-of `GET /v8/management/credentials` until the next observation replaces it. Like
+of `GET /v8/management/credentials` until the next observation replaces it. A
+probe whose window routing cannot evaluate (a reset that has already passed or
+is not a Unix timestamp in seconds) never qualifies either. Like
 the manual reset, this clears every cooldown on the credential, including
 model-scoped quota blocks held alongside the credential-level one, non-quota model
 cooldowns (for example `transient_error` or `model_not_supported`), and forced
@@ -226,8 +231,17 @@ report: a Codex account-wide quota error (`insufficient_quota`,
 `credit_balance_exhausted`, or `subscription_sharing_usage_limit_exceeded`, which
 stay credential-level even with model-level cooling) or a Claude rejection on a
 claim other than the shared 5h and 7d windows (for example `seven_day_opus` or an
-overage claim). With `upstream.codex.model-level-cooling` or
-`upstream.claude.model-level-cooling` enabled, other usage-limit `429`s produce
+overage claim). A Claude rejection of the 5h or 7d window also needs that window
+in the probe. Each such cause holds until the deadline its own `429` set, even
+after a later error on another model or a longer rejection on another claim, and
+across restarts (the cooldown state record keeps the deadlines in
+`cred_quota_probe_hidden_until`, `cred_quota_probe_claude_5h_until` and
+`cred_quota_probe_claude_7d_until`) and credential reloads. Once a cause has
+ended, a probe may release the block even while a longer cause still runs. A
+credential registered with an active block takes its cause from the `LastError`
+and cooldown signals it carries, held until the block ends. With
+`upstream.codex.model-level-cooling` or `upstream.claude.model-level-cooling`
+enabled, other usage-limit `429`s produce
 model-scoped blocks, so probes do not release them early. The probe response
 format is unchanged; the release shows up in `quota_blocked` and `cooldowns` of
 `GET /v8/management/credentials`. No background token consumption is generated:

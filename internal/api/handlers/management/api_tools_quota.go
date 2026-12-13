@@ -1,13 +1,13 @@
 package management
 
 import (
-	"encoding/json"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -172,7 +172,10 @@ func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeW
 // codexProbeAdditionalLimitReached reports whether any additional, model-specific
 // rate limit of a Codex usage probe is reached or disallows requests. Without
 // model-level cooling such a limit blocks the whole credential like the main
-// one. valid is false when the list is present but not an array of limits.
+// one. Each flag an entry carries is read on its own. valid is false when the
+// list is present but not an array of limits, or when an entry lacks a rate
+// limit with both flags: like the main limit, an entry is only read as
+// available when it says so explicitly.
 func codexProbeAdditionalLimitReached(raw json.RawMessage) (reached bool, valid bool) {
 	if len(raw) == 0 {
 		return false, true
@@ -186,16 +189,21 @@ func codexProbeAdditionalLimitReached(raw json.RawMessage) (reached bool, valid 
 	if errUnmarshal := json.Unmarshal(raw, &limits); errUnmarshal != nil {
 		return false, false
 	}
+	valid = true
 	for _, limit := range limits {
-		if limit.RateLimit == nil {
+		rateLimit := limit.RateLimit
+		if rateLimit == nil {
+			valid = false
 			continue
 		}
-		if (limit.RateLimit.Allowed != nil && !*limit.RateLimit.Allowed) ||
-			(limit.RateLimit.Reached != nil && *limit.RateLimit.Reached) {
-			return true, true
+		if rateLimit.Allowed == nil || rateLimit.Reached == nil {
+			valid = false
+		}
+		if (rateLimit.Allowed != nil && !*rateLimit.Allowed) || (rateLimit.Reached != nil && *rateLimit.Reached) {
+			reached = true
 		}
 	}
-	return false, true
+	return reached, valid
 }
 
 type claudeProbeWindow struct {

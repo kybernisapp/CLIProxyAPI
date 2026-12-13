@@ -716,6 +716,15 @@ func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRec
 			if prevCredQuota && (!recCredQuota || prevQuota.NextRecoverAt.After(quota.NextRecoverAt) || len(mergedQuota.cooldownSignals) == 0) {
 				mergedQuota.cooldownSignals = prevQuota.cooldownSignals
 			}
+			// Every cause of the merged block still needs the probe to show it.
+			var probeCause quotaProbeCause
+			if prevCredQuota {
+				probeCause = auth.credQuotaProbeCause
+			}
+			if recCredQuota {
+				probeCause = probeCause.union(quotaProbeCauseFromRecord(record, quota.NextRecoverAt))
+			}
+			auth.credQuotaProbeCause = probeCause
 		} else if prevQuota.Exceeded && prevQuota.NextRecoverAt.After(now) {
 			mergedQuota.Exceeded = true
 			if prevQuota.NextRecoverAt.After(mergedQuota.NextRecoverAt) {
@@ -1303,8 +1312,9 @@ func seedModelForceCooldownDeadline(state *ModelState) {
 	}
 }
 
-// seedInitialForceCooldownDeadlines initializes explicit force-cooldown provenance
-// once from pre-populated Auth/ModelState struct literals before runtime updates.
+// seedInitialForceCooldownDeadlines initializes explicit force-cooldown provenance,
+// and the usage probe cause of an auth-level credential_quota block, once from
+// pre-populated Auth/ModelState struct literals before runtime updates.
 func seedInitialForceCooldownDeadlines(auth *Auth) {
 	if auth == nil {
 		return
@@ -1316,6 +1326,7 @@ func seedInitialForceCooldownDeadlines(auth *Auth) {
 		return
 	}
 	auth.forceCooldownSeeded = true
+	seedCredentialQuotaProbeCause(auth)
 	if !isForceCooldownError(auth.LastError) {
 		return
 	}
@@ -1895,6 +1906,9 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 	if a.ForceCooldownEvaluated != b.ForceCooldownEvaluated ||
 		!a.ForceCooldownUntil.Equal(b.ForceCooldownUntil) ||
 		!a.CredQuotaForceCooldownUntil.Equal(b.CredQuotaForceCooldownUntil) ||
+		!a.CredQuotaProbeHiddenUntil.Equal(b.CredQuotaProbeHiddenUntil) ||
+		!a.CredQuotaProbeClaude5hUntil.Equal(b.CredQuotaProbeClaude5hUntil) ||
+		!a.CredQuotaProbeClaude7dUntil.Equal(b.CredQuotaProbeClaude7dUntil) ||
 		!a.IndependentForceCooldownUntil.Equal(b.IndependentForceCooldownUntil) ||
 		!a.CredentialRetryAfter.Equal(b.CredentialRetryAfter) ||
 		!a.AuthCredentialRebindUntil.Equal(b.AuthCredentialRebindUntil) ||
@@ -1985,10 +1999,12 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		cooldownSignals = sanitizePersistedClaudeCooldownSignals(auth.Quota.cooldownSignals)
 	}
 	var credQuotaForceUntil time.Time
+	var probeCause quotaProbeCause
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 		if u := effectiveCredQuotaForceUntil(auth); u.After(now) {
 			credQuotaForceUntil = u
 		}
+		probeCause = auth.credQuotaProbeCause
 	}
 	var authQuotaForceUntil time.Time
 	if auth.quotaForceCooldownUntil.After(now) {
@@ -2012,6 +2028,9 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		ForceCooldownUntil:              authForceUntil,
 		QuotaForceCooldownUntil:         authQuotaForceUntil,
 		CredQuotaForceCooldownUntil:     credQuotaForceUntil,
+		CredQuotaProbeHiddenUntil:       probeCause.hiddenUntil,
+		CredQuotaProbeClaude5hUntil:     probeCause.claude5hUntil,
+		CredQuotaProbeClaude7dUntil:     probeCause.claude7dUntil,
 		ForceCooldownEvaluated:          true,
 		CredentialRetryAfter:            credentialRetryAfter,
 		AuthCredentialRebindUntil:       authCredentialRebindUntil,
@@ -2687,6 +2706,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 									if prevAuthCredActive && prevAuthCredRecoverAt.After(authNext) {
 										authNext = prevAuthCredRecoverAt
 									}
+									noteCredentialQuotaProbeCause(auth, result.Error, rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders), credentialNext, prevAuthCredActive)
 									auth.Quota.Exceeded = true
 									auth.Quota.Reason = "credential_quota"
 									auth.Quota.NextRecoverAt = authNext
@@ -2975,6 +2995,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							auth.Quota.cooldownSignals = nil
 						}
 						if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
+							// The deadline this error set on its own, before the longer
+							// prior block extended it; without a retry hint it reuses the
+							// block's deadline.
+							causeUntil := auth.Quota.NextRecoverAt
+							if result.RetryAfter != nil {
+								causeUntil = now.Add(max(*result.RetryAfter, minQuotaCooldownFloor)).Round(0)
+							}
+							noteCredentialQuotaProbeCause(auth, result.Error, rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders), causeUntil, prevAuthCredActive)
 							auth.Quota.Reason = "credential_quota"
 							if isForceCooldownError(result.Error) && ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
 								auth.credQuotaForceUntil = ownAuthForceDeadline

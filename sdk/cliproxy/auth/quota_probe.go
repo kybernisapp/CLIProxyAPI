@@ -52,11 +52,13 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 		observation.Signals[QuotaProbeIncompleteHeader] = "true"
 	}
 	registeredModels := modelsForRegisteredAuth(base.ID)
-	now := time.Now()
 
 	releaseMutation := m.lockAuthMutation(base.ID)
 	defer releaseMutation()
 	m.mu.Lock()
+	// Taken under the locks: a block that expired while this probe waited for
+	// them must not authorize a reset of the credential's other cooldowns.
+	now := time.Now()
 	current := m.auths[base.ID]
 	if current == nil || current.RegistrationEpoch != base.RegistrationEpoch ||
 		!strings.EqualFold(strings.TrimSpace(current.Provider), provider) ||
@@ -67,7 +69,7 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 	}
 	shouldReset := quotaProbeShowsAvailable(provider, observation, now) &&
 		current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) &&
-		quotaProbeSeesCooldownCause(provider, current) &&
+		quotaProbeSeesCooldownCause(provider, current, observation, now) &&
 		!current.Disabled && current.Status != StatusDisabled && !hasUnauthorizedAuthFailure(current) &&
 		!current.UpdatedAt.After(startedAt)
 	current.Quota = mergeQuotaObservation(current.Quota, observation)
@@ -98,77 +100,222 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 // quotaProbeShowsAvailable reports whether a probe observation shows quota left
 // in every window it carries. A Codex probe must also explicitly report that the
 // limit is not reached and requests are allowed, and report no reached
-// additional limit. An incomplete probe, or one without any window, never counts
-// as available.
+// additional limit. An incomplete probe, one without any window, or one carrying
+// a window routing cannot evaluate (an expired or unparseable reset) never
+// counts as available: such a window may still be exhausted.
 func quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool {
 	if quotaSignal(q.Signals, QuotaProbeIncompleteHeader) != "" {
 		return false
 	}
-	if provider == "codex" &&
-		(!strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Limit-Reached"), "false") ||
-			!strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Allowed"), "true") ||
-			quotaSignal(q.Signals, QuotaProbeAdditionalLimitReachedHeader) != "") {
+	usedField := "used-percent"
+	if provider == "claude" {
+		usedField = "utilization"
+	} else if !strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Limit-Reached"), "false") ||
+		!strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Allowed"), "true") ||
+		quotaSignal(q.Signals, QuotaProbeAdditionalLimitReachedHeader) != "" {
 		return false
 	}
-	percent, ok := subscriptionRemainingForAuth(&Auth{Provider: provider, Quota: q}, now)
-	if !ok && provider == "claude" {
-		return claudeProbeWindowsUnstarted(q.Signals)
+	carried, unstarted := 0, 0
+	for _, prefix := range subscriptionWindowPrefixes(provider) {
+		used := quotaSignal(q.Signals, prefix+usedField)
+		if used == "" {
+			continue
+		}
+		// An unused Claude window that has not started carries no reset.
+		// Routing skips it as unusable, yet it is fully available.
+		if provider == "claude" && used == "0" && quotaSignal(q.Signals, prefix+"reset") == "" {
+			unstarted++
+			continue
+		}
+		carried++
 	}
-	return ok && percent > 0
-}
-
-// quotaProbeSeesCooldownCause reports whether the recorded cause of the
-// credential's credential_quota cooldown is a limit the usage probe reports. A
-// Codex account-wide quota error (billing exhaustion or the Subscription Sharing
-// limit) and a Claude rejection on a claim other than the shared 5h and 7d
-// windows (a model-family weekly limit such as seven_day_opus, or an overage
-// claim) block the whole credential while the probed windows still look
-// available, so releasing such a block would only let the next request trip it
-// again. A cooldown without a recorded cause counts as visible.
-func quotaProbeSeesCooldownCause(provider string, current *Auth) bool {
-	switch provider {
-	case "codex":
-		if current.LastError == nil {
-			return true
-		}
-		cause := strings.ToLower(current.LastError.Code + " " + current.LastError.Message)
-		for _, code := range []string{"insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"} {
-			if strings.Contains(cause, code) {
-				return false
-			}
-		}
-	case "claude":
-		signals := current.Quota.cooldownSignals
-		for key, value := range signals {
-			window, ok := claudeUnifiedWindowName(key)
-			if ok && window != "5h" && window != "7d" && strings.EqualFold(strings.TrimSpace(value), "rejected") {
-				return false
-			}
-		}
-		switch strings.ToLower(quotaSignal(signals, "Anthropic-Ratelimit-Unified-Representative-Claim")) {
-		case "", "five_hour", "seven_day":
-		default:
+	windows := subscriptionWindows(&Auth{Provider: provider, Quota: q}, now)
+	if carried+unstarted == 0 || len(windows) != carried {
+		return false
+	}
+	for _, window := range windows {
+		if window.remaining <= 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// claudeProbeWindowsUnstarted reports whether the probe carries at least one
-// Claude window and every window it carries is unused and not yet started:
-// utilization 0 without a reset. Routing skips such windows as unusable, so
-// subscriptionRemainingForAuth finds none, yet the account is fully available.
-func claudeProbeWindowsUnstarted(signals map[string]string) bool {
-	found := false
-	for _, prefix := range subscriptionWindowPrefixes("claude") {
-		used := quotaSignal(signals, prefix+"utilization")
-		if used == "" {
-			continue
-		}
-		if used != "0" || quotaSignal(signals, prefix+"reset") != "" {
+// quotaProbeSeesCooldownCause reports whether the usage probe reports every
+// cause of the credential's credential_quota cooldown that is still in force. A
+// Codex account-wide quota error (billing exhaustion or the Subscription Sharing
+// limit) and a Claude rejection on a claim other than the shared 5h and 7d
+// windows (a model-family weekly limit such as seven_day_opus, or an overage
+// claim) block the whole credential while the probed windows still look
+// available, so releasing such a block would only let the next request trip it
+// again. A Claude rejection of a shared window also needs that window in the
+// probe. The causes come from the block's recorded mark, which survives later
+// errors and rejections, and each counts only until its own deadline. A block
+// without a recorded cause falls back to its LastError and cooldown signals,
+// which then last as long as the block. A cooldown without any cause counts as
+// visible.
+func quotaProbeSeesCooldownCause(provider string, current *Auth, observation QuotaState, now time.Time) bool {
+	cause := current.credQuotaProbeCause
+	if cause.isZero() {
+		cause = quotaProbeCauseOf(provider, current.LastError, current.Quota.cooldownSignals, current.Quota.NextRecoverAt)
+	}
+	if cause.hiddenUntil.After(now) {
+		return false
+	}
+	for _, window := range cause.claudeWindowsAt(now) {
+		if quotaSignal(observation.Signals, claudeUnifiedWindowHeader(window, "Utilization")) == "" {
 			return false
 		}
-		found = true
 	}
-	return found
+	return true
+}
+
+// quotaProbeCause is what the causes of an auth-level credential_quota block
+// require from a usage probe before the probe may release the block. Each
+// requirement holds until the deadline of the latest cause that set it, so a
+// cause that ended releases its requirement while a longer one keeps the block.
+type quotaProbeCause struct {
+	// hiddenUntil is the deadline of a limit no usage probe reports.
+	hiddenUntil time.Time
+	// claude5hUntil and claude7dUntil are the deadlines of a Claude rejection
+	// that named that shared window, which the probe must then report.
+	claude5hUntil, claude7dUntil time.Time
+}
+
+func (c quotaProbeCause) isZero() bool {
+	return c.hiddenUntil.IsZero() && c.claude5hUntil.IsZero() && c.claude7dUntil.IsZero()
+}
+
+func (c quotaProbeCause) equal(other quotaProbeCause) bool {
+	return c.hiddenUntil.Equal(other.hiddenUntil) && c.claude5hUntil.Equal(other.claude5hUntil) &&
+		c.claude7dUntil.Equal(other.claude7dUntil)
+}
+
+// union keeps the later deadline of every requirement.
+func (c quotaProbeCause) union(other quotaProbeCause) quotaProbeCause {
+	return quotaProbeCause{
+		hiddenUntil:   laterTime(c.hiddenUntil, other.hiddenUntil),
+		claude5hUntil: laterTime(c.claude5hUntil, other.claude5hUntil),
+		claude7dUntil: laterTime(c.claude7dUntil, other.claude7dUntil),
+	}
+}
+
+func laterTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// claudeWindowsAt lists the shared Claude windows the probe must report at now.
+func (c quotaProbeCause) claudeWindowsAt(now time.Time) []string {
+	var windows []string
+	if c.claude5hUntil.After(now) {
+		windows = append(windows, "5h")
+	}
+	if c.claude7dUntil.After(now) {
+		windows = append(windows, "7d")
+	}
+	return windows
+}
+
+// quotaProbeCauseOf derives what one cause of a credential_quota block requires
+// from a usage probe until that cause ends: the error that armed or extended
+// the block and, for Claude, the rejected rate limit signals of that response.
+func quotaProbeCauseOf(provider string, err *Error, claudeSignals map[string]string, until time.Time) quotaProbeCause {
+	var cause quotaProbeCause
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "codex":
+		if quotaErrorHiddenFromProbe(err) {
+			cause.hiddenUntil = until
+		}
+	case "claude":
+		for key, value := range claudeSignals {
+			window, ok := claudeUnifiedWindowName(key)
+			if ok && strings.EqualFold(strings.TrimSpace(value), "rejected") {
+				cause = cause.withClaudeWindow(window, until)
+			}
+		}
+		switch claim := strings.ToLower(quotaSignal(claudeSignals, "Anthropic-Ratelimit-Unified-Representative-Claim")); claim {
+		case "":
+		case "five_hour":
+			cause = cause.withClaudeWindow("5h", until)
+		case "seven_day":
+			cause = cause.withClaudeWindow("7d", until)
+		default:
+			cause.hiddenUntil = laterTime(cause.hiddenUntil, until)
+		}
+	}
+	return cause
+}
+
+// withClaudeWindow adds a rejected Claude window lasting until the given time. A
+// window other than the shared 5h and 7d ones is one no usage probe reports.
+func (c quotaProbeCause) withClaudeWindow(window string, until time.Time) quotaProbeCause {
+	switch window {
+	case "5h":
+		c.claude5hUntil = laterTime(c.claude5hUntil, until)
+	case "7d":
+		c.claude7dUntil = laterTime(c.claude7dUntil, until)
+	default:
+		c.hiddenUntil = laterTime(c.hiddenUntil, until)
+	}
+	return c
+}
+
+// quotaProbeCauseFromRecord restores the cause of a persisted auth-level
+// credential_quota block whose deadline is recoverAt. A record that carries no
+// cause falls back to its LastError and cooldown signals, which then last as
+// long as the block.
+func quotaProbeCauseFromRecord(record CooldownStateRecord, recoverAt time.Time) quotaProbeCause {
+	cause := quotaProbeCause{
+		hiddenUntil:   record.CredQuotaProbeHiddenUntil,
+		claude5hUntil: record.CredQuotaProbeClaude5hUntil,
+		claude7dUntil: record.CredQuotaProbeClaude7dUntil,
+	}
+	if cause.isZero() {
+		cause = quotaProbeCauseOf(record.Provider, record.LastError, record.CooldownSignals, recoverAt)
+	}
+	return cause
+}
+
+// quotaErrorHiddenFromProbe reports whether err is a Codex account-wide quota
+// error that no usage probe window reports. codexQuotaErrorScope keeps these
+// credential-scoped even with model-level cooling.
+func quotaErrorHiddenFromProbe(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	cause := strings.ToLower(err.Code + " " + err.Message)
+	for _, code := range []string{"insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded"} {
+		if strings.Contains(cause, code) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteCredentialQuotaProbeCause records, while err arms or extends the
+// auth-level credential_quota block, what this cause requires from a usage
+// probe until until, the deadline err set on its own; claudeSignals are the
+// rejected Claude signals of that response. Causes accumulate while the block
+// stays active, so a later error or a longer rejection that replaces LastError
+// or the cooldown signals cannot hide an earlier cause before it ends.
+func noteCredentialQuotaProbeCause(auth *Auth, err *Error, claudeSignals map[string]string, until time.Time, prevActive bool) {
+	cause := quotaProbeCauseOf(auth.Provider, err, claudeSignals, until)
+	if prevActive {
+		cause = cause.union(auth.credQuotaProbeCause)
+	}
+	auth.credQuotaProbeCause = cause
+}
+
+// seedCredentialQuotaProbeCause records the cause of an active auth-level
+// credential_quota block an auth carried in, from its LastError and cooldown
+// signals, so a later error that replaces them cannot hide that cause. The
+// cause then lasts as long as the block.
+func seedCredentialQuotaProbeCause(auth *Auth) {
+	if !auth.credQuotaProbeCause.isZero() || !auth.Quota.Exceeded || auth.Quota.Reason != "credential_quota" || auth.Quota.NextRecoverAt.IsZero() {
+		return
+	}
+	auth.credQuotaProbeCause = quotaProbeCauseOf(auth.Provider, auth.LastError, auth.Quota.cooldownSignals, auth.Quota.NextRecoverAt)
 }
