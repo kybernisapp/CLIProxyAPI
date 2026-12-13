@@ -160,6 +160,8 @@ func TestQuotaProbeShowsAvailable(t *testing.T) {
 		{name: "codex no windows", provider: "codex", signals: codex(nil,
 			"X-Codex-Primary-Used-Percent", "X-Codex-Primary-Reset-At", "X-Codex-Secondary-Used-Percent", "X-Codex-Secondary-Reset-At")},
 		{name: "codex incomplete", provider: "codex", signals: codex(incomplete)},
+		{name: "codex additional limit reached", provider: "codex",
+			signals: codex(map[string]string{QuotaProbeAdditionalLimitReachedHeader: "true"})},
 		{name: "codex primary only", provider: "codex", want: true,
 			signals: codex(nil, "X-Codex-Secondary-Used-Percent", "X-Codex-Secondary-Reset-At")},
 		{name: "claude available", provider: "claude", signals: claude(nil), want: true},

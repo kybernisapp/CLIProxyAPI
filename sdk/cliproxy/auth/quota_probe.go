@@ -14,6 +14,13 @@ import (
 // whole credential, so the probe never counts as showing quota available.
 const QuotaProbeIncompleteHeader = "X-Quota-Probe-Incomplete"
 
+// QuotaProbeAdditionalLimitReachedHeader marks a Codex usage probe in which an
+// additional, model-specific rate limit is reached or disallows requests.
+// Without model-level cooling such a limit blocks the whole credential, and the
+// probe cannot tell that block from one by the main limit, so the probe never
+// counts as showing quota available.
+const QuotaProbeAdditionalLimitReachedHeader = "X-Codex-Additional-Limit-Reached"
+
 // ObserveQuotaProbe records a successful provider usage probe without treating it
 // as a generation result. startedAt must be captured before sending the probe: a
 // response that arrives late must not replace observations collected since that
@@ -88,15 +95,17 @@ func (m *Manager) ObserveQuotaProbe(base *Auth, headers http.Header, startedAt t
 
 // quotaProbeShowsAvailable reports whether a probe observation shows quota left
 // in every window it carries. A Codex probe must also explicitly report that the
-// limit is not reached and requests are allowed. An incomplete probe, or one
-// without any window, never counts as available.
+// limit is not reached and requests are allowed, and report no reached
+// additional limit. An incomplete probe, or one without any window, never counts
+// as available.
 func quotaProbeShowsAvailable(provider string, q QuotaState, now time.Time) bool {
 	if quotaSignal(q.Signals, QuotaProbeIncompleteHeader) != "" {
 		return false
 	}
 	if provider == "codex" &&
 		(!strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Limit-Reached"), "false") ||
-			!strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Allowed"), "true")) {
+			!strings.EqualFold(quotaSignal(q.Signals, "X-Codex-Allowed"), "true") ||
+			quotaSignal(q.Signals, QuotaProbeAdditionalLimitReachedHeader) != "") {
 		return false
 	}
 	percent, ok := subscriptionRemainingForAuth(&Auth{Provider: provider, Quota: q}, now)

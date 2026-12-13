@@ -63,6 +63,27 @@ func TestQuotaProbeHeaders(t *testing.T) {
 				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
 				"X-Codex-Primary-Reset-After-Seconds": "120",
 			}},
+		{name: "codex additional limit reached", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":false,"limit_reached":true}}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeAdditionalLimitReachedHeader: "true",
+			}},
+		{name: "codex additional limit available", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","rate_limit":{"allowed":true,"limit_reached":false}},{"limit_name":"other","rate_limit":null}]}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120",
+			}},
+		{name: "codex additional limits malformed", provider: "codex",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120}},"additional_rate_limits":{"GPT-5.3-Codex-Spark":{"limit_reached":true}}}`,
+			want: map[string]string{
+				"X-Codex-Allowed": "true", "X-Codex-Limit-Reached": "false",
+				"X-Codex-Primary-Used-Percent": "0", "X-Codex-Primary-Window-Minutes": "300",
+				"X-Codex-Primary-Reset-After-Seconds": "120", coreauth.QuotaProbeIncompleteHeader: "true",
+			}},
 		{name: "claude invalid seven day", provider: "claude",
 			body: `{"five_hour":{"utilization":0,"resets_at":"2027-01-01T00:00:00Z"},"seven_day":{"utilization":101,"resets_at":"2027-01-02T00:00:00Z"}}`,
 			want: map[string]string{
@@ -276,6 +297,10 @@ func TestAPICallV8ProbeReleasesCredentialQuotaCooldown(t *testing.T) {
 			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}}}`},
 		{name: "invalid secondary window",
 			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}`},
+		{name: "additional limit available", released: true,
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","metered_feature":"codex_bengalfox","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":120}}}]}`},
+		{name: "additional limit reached",
+			body: `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":3600}},"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","metered_feature":"codex_bengalfox","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_after_seconds":120}}}]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			newCodexUsageTLSServer(t, test.body)

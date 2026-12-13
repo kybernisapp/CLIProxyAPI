@@ -206,16 +206,21 @@ limit `429` that blocks the whole account) and the probe reports at least one
 quota window and shows quota left in every window it reports, the probe runs the
 same reset as `POST /v8/management/routing/cooldown/reset`. A Claude window that
 has not started yet (utilization `0` without `resets_at`) counts as unused. For
-Codex the probe must also report `limit_reached: false` and `allowed: true`. A
-probe whose body carries a malformed window never qualifies; its observation
+Codex the probe must also report `limit_reached: false` and `allowed: true`, and
+no entry of `additional_rate_limits` may report `limit_reached: true` or
+`allowed: false`: without model-level cooling a model-specific limit (for example
+Spark) blocks the whole credential like the main one, so a reached additional
+limit keeps the cooldown and its observation carries
+`X-Codex-Additional-Limit-Reached: true`. A probe whose body carries a malformed
+window or `additional_rate_limits` list never qualifies; its observation
 carries the synthetic signal `X-Quota-Probe-Incomplete: true` in `quota.signals`
 of `GET /v8/management/credentials` until the next observation replaces it. Like
 the manual reset, this clears every cooldown on the credential, including
 model-scoped quota blocks held alongside the credential-level one, non-quota model
 cooldowns (for example `transient_error` or `model_not_supported`), and forced
 cooldowns. The reset is skipped for disabled or terminally unauthorized
-credentials, when the only quota block is model-scoped (the probe cannot see
-model-specific limits), and when the credential changed while the probe was in
+credentials, when the only quota block is model-scoped (the probe cannot tell
+which model a block belongs to), and when the credential changed while the probe was in
 flight. With `upstream.codex.model-level-cooling` or
 `upstream.claude.model-level-cooling` enabled, usage-limit `429`s produce
 model-scoped blocks, so probes do not release them early. The probe response

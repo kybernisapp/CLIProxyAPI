@@ -87,13 +87,18 @@ func quotaProbeHeaders(provider string, body []byte) http.Header {
 				Primary   *codexProbeWindow `json:"primary_window"`
 				Secondary *codexProbeWindow `json:"secondary_window"`
 			} `json:"rate_limit"`
+			Additional json.RawMessage `json:"additional_rate_limits"`
 		}
 		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
 			return nil
 		}
 		validPrimary := addCodexProbeWindow(headers, "X-Codex-Primary-", payload.RateLimit.Primary)
 		validSecondary := addCodexProbeWindow(headers, "X-Codex-Secondary-", payload.RateLimit.Secondary)
-		incomplete = !validPrimary || !validSecondary
+		reached, validAdditional := codexProbeAdditionalLimitReached(payload.Additional)
+		incomplete = !validPrimary || !validSecondary || !validAdditional
+		if reached {
+			headers.Set(coreauth.QuotaProbeAdditionalLimitReachedHeader, "true")
+		}
 		if payload.RateLimit.Allowed != nil {
 			headers.Set("X-Codex-Allowed", strconv.FormatBool(*payload.RateLimit.Allowed))
 		}
@@ -162,6 +167,35 @@ func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeW
 	headers.Set(prefix+"Used-Percent", strconv.FormatFloat(used, 'f', -1, 64))
 	headers.Set(prefix+"Window-Minutes", strconv.FormatInt(seconds/60, 10))
 	return true
+}
+
+// codexProbeAdditionalLimitReached reports whether any additional, model-specific
+// rate limit of a Codex usage probe is reached or disallows requests. Without
+// model-level cooling such a limit blocks the whole credential like the main
+// one. valid is false when the list is present but not an array of limits.
+func codexProbeAdditionalLimitReached(raw json.RawMessage) (reached bool, valid bool) {
+	if len(raw) == 0 {
+		return false, true
+	}
+	var limits []struct {
+		RateLimit *struct {
+			Allowed *bool `json:"allowed"`
+			Reached *bool `json:"limit_reached"`
+		} `json:"rate_limit"`
+	}
+	if errUnmarshal := json.Unmarshal(raw, &limits); errUnmarshal != nil {
+		return false, false
+	}
+	for _, limit := range limits {
+		if limit.RateLimit == nil {
+			continue
+		}
+		if (limit.RateLimit.Allowed != nil && !*limit.RateLimit.Allowed) ||
+			(limit.RateLimit.Reached != nil && *limit.RateLimit.Reached) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 type claudeProbeWindow struct {
