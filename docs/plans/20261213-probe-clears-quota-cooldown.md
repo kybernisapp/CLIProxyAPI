@@ -126,9 +126,9 @@
 - [x] run `go test ./internal/api/handlers/management/...` - must pass before task 4
 
 ### Task 4: Verify acceptance criteria
-- [ ] run `gofmt -l .` (no output) and the compile check from `AGENTS.md`
-- [ ] run `go vet ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...`
-- [ ] run `go test ./...`
+- [x] run `gofmt -l .` (no output) and the compile check from `AGENTS.md`
+- [x] run `go vet ./sdk/cliproxy/auth/... ./internal/api/handlers/management/...`
+- [x] run `go test ./...`
 
 ### Task 5: [Final] Update documentation
 - [ ] `docs/management-api-v8.md:200`: replace "Probes update observations without clearing cooldowns" with the new rule. An available probe on an auth-level `credential_quota` block triggers the same reset as `/routing/cooldown/reset`, including the non-quota and forced model cooldowns it clears.
