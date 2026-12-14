@@ -1,13 +1,13 @@
 package management
 
 import (
-	"encoding/json"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -77,6 +77,7 @@ func isQuotaProbeRequest(provider string, request *http.Request) bool {
 
 func quotaProbeHeaders(provider string, body []byte) http.Header {
 	headers := make(http.Header)
+	incomplete := false
 	switch provider {
 	case "codex":
 		var payload struct {
@@ -86,12 +87,18 @@ func quotaProbeHeaders(provider string, body []byte) http.Header {
 				Primary   *codexProbeWindow `json:"primary_window"`
 				Secondary *codexProbeWindow `json:"secondary_window"`
 			} `json:"rate_limit"`
+			Additional json.RawMessage `json:"additional_rate_limits"`
 		}
 		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
 			return nil
 		}
-		addCodexProbeWindow(headers, "X-Codex-Primary-", payload.RateLimit.Primary)
-		addCodexProbeWindow(headers, "X-Codex-Secondary-", payload.RateLimit.Secondary)
+		validPrimary := addCodexProbeWindow(headers, "X-Codex-Primary-", payload.RateLimit.Primary)
+		validSecondary := addCodexProbeWindow(headers, "X-Codex-Secondary-", payload.RateLimit.Secondary)
+		reached, validAdditional := codexProbeAdditionalLimitReached(payload.Additional)
+		incomplete = !validPrimary || !validSecondary || !validAdditional
+		if reached {
+			headers.Set(coreauth.QuotaProbeAdditionalLimitReachedHeader, "true")
+		}
 		if payload.RateLimit.Allowed != nil {
 			headers.Set("X-Codex-Allowed", strconv.FormatBool(*payload.RateLimit.Allowed))
 		}
@@ -106,8 +113,15 @@ func quotaProbeHeaders(provider string, body []byte) http.Header {
 		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
 			return nil
 		}
-		addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-5h-", payload.FiveHour)
-		addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-7d-", payload.SevenDay)
+		validFiveHour := addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-5h-", payload.FiveHour)
+		validSevenDay := addClaudeProbeWindow(headers, "Anthropic-Ratelimit-Unified-7d-", payload.SevenDay)
+		incomplete = !validFiveHour || !validSevenDay
+	}
+	// A window present in the body but rejected by validation must not let the
+	// remaining windows read as the whole picture. The marker only accompanies
+	// usable signals: a probe without any yields no observation at all.
+	if incomplete && len(headers) != 0 {
+		headers.Set(coreauth.QuotaProbeIncompleteHeader, "true")
 	}
 	return headers
 }
@@ -119,15 +133,20 @@ type codexProbeWindow struct {
 	ResetAt           *json.Number `json:"reset_at"`
 }
 
-func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeWindow) {
-	if window == nil || window.UsedPercent == nil || window.LimitWindowSecond == nil {
-		return
+// addCodexProbeWindow writes a valid window as Codex quota headers. It reports
+// false when the window is present but invalid; an absent window is valid.
+func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeWindow) bool {
+	if window == nil {
+		return true
+	}
+	if window.UsedPercent == nil || window.LimitWindowSecond == nil {
+		return false
 	}
 	used, errUsed := window.UsedPercent.Float64()
 	seconds, errSeconds := window.LimitWindowSecond.Int64()
 	if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used > 100 ||
 		errSeconds != nil || seconds <= 0 || seconds%60 != 0 {
-		return
+		return false
 	}
 	hasReset := false
 	if window.ResetAt != nil {
@@ -143,10 +162,48 @@ func addCodexProbeWindow(headers http.Header, prefix string, window *codexProbeW
 		}
 	}
 	if !hasReset {
-		return
+		return false
 	}
 	headers.Set(prefix+"Used-Percent", strconv.FormatFloat(used, 'f', -1, 64))
 	headers.Set(prefix+"Window-Minutes", strconv.FormatInt(seconds/60, 10))
+	return true
+}
+
+// codexProbeAdditionalLimitReached reports whether any additional, model-specific
+// rate limit of a Codex usage probe is reached or disallows requests. Without
+// model-level cooling such a limit blocks the whole credential like the main
+// one. Each flag an entry carries is read on its own. valid is false when the
+// list is present but not an array of limits, or when an entry lacks a rate
+// limit with both flags: like the main limit, an entry is only read as
+// available when it says so explicitly.
+func codexProbeAdditionalLimitReached(raw json.RawMessage) (reached bool, valid bool) {
+	if len(raw) == 0 {
+		return false, true
+	}
+	var limits []struct {
+		RateLimit *struct {
+			Allowed *bool `json:"allowed"`
+			Reached *bool `json:"limit_reached"`
+		} `json:"rate_limit"`
+	}
+	if errUnmarshal := json.Unmarshal(raw, &limits); errUnmarshal != nil {
+		return false, false
+	}
+	valid = true
+	for _, limit := range limits {
+		rateLimit := limit.RateLimit
+		if rateLimit == nil {
+			valid = false
+			continue
+		}
+		if rateLimit.Allowed == nil || rateLimit.Reached == nil {
+			valid = false
+		}
+		if (rateLimit.Allowed != nil && !*rateLimit.Allowed) || (rateLimit.Reached != nil && *rateLimit.Reached) {
+			reached = true
+		}
+	}
+	return reached, valid
 }
 
 type claudeProbeWindow struct {
@@ -154,16 +211,35 @@ type claudeProbeWindow struct {
 	ResetsAt    *string      `json:"resets_at"`
 }
 
-func addClaudeProbeWindow(headers http.Header, prefix string, window *claudeProbeWindow) {
-	if window == nil || window.Utilization == nil || window.ResetsAt == nil {
-		return
+// addClaudeProbeWindow writes a valid window as Claude quota headers. It reports
+// false when the window is present but invalid; an absent window is valid.
+func addClaudeProbeWindow(headers http.Header, prefix string, window *claudeProbeWindow) bool {
+	if window == nil {
+		return true
+	}
+	if window.Utilization == nil {
+		return false
 	}
 	used, errUsed := window.Utilization.Float64()
+	if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used > 100 {
+		return false
+	}
+	if window.ResetsAt == nil {
+		// An unused window has not started yet and carries no reset. Its zero
+		// utilization is recorded without a reset, which routing skips as an
+		// unusable window, so a probe whose windows are all unused still shows
+		// the account available.
+		if used != 0 {
+			return false
+		}
+		headers.Set(prefix+"Utilization", "0")
+		return true
+	}
 	resetAt, errReset := time.Parse(time.RFC3339Nano, *window.ResetsAt)
-	if errUsed != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 || used > 100 ||
-		errReset != nil || resetAt.Unix() <= 0 {
-		return
+	if errReset != nil || resetAt.Unix() <= 0 {
+		return false
 	}
 	headers.Set(prefix+"Utilization", strconv.FormatFloat(used/100, 'f', -1, 64))
 	headers.Set(prefix+"Reset", strconv.FormatInt(resetAt.Unix(), 10))
+	return true
 }

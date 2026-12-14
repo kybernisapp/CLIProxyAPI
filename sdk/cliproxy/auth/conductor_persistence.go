@@ -308,6 +308,9 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if !after.credQuotaForceUntil.Equal(before.credQuotaForceUntil) && (!preserveConcurrent || target.credQuotaForceUntil.Equal(before.credQuotaForceUntil)) {
 		target.credQuotaForceUntil = after.credQuotaForceUntil
 	}
+	if !after.credQuotaProbeCause.equal(before.credQuotaProbeCause) && (!preserveConcurrent || target.credQuotaProbeCause.equal(before.credQuotaProbeCause)) {
+		target.credQuotaProbeCause = after.credQuotaProbeCause
+	}
 	if !after.credentialRetryAfter.Equal(before.credentialRetryAfter) && (!preserveConcurrent || target.credentialRetryAfter.Equal(before.credentialRetryAfter)) {
 		target.credentialRetryAfter = after.credentialRetryAfter
 	}
@@ -346,6 +349,7 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 		target.forceCooldownUntil = time.Time{}
 		target.quotaForceCooldownUntil = time.Time{}
 		target.credQuotaForceUntil = time.Time{}
+		target.credQuotaProbeCause = quotaProbeCause{}
 		target.credentialRetryAfter = time.Time{}
 		target.authCredentialRebindUntil = time.Time{}
 		target.nonAuthCredentialRetryAfter = time.Time{}

@@ -171,6 +171,12 @@ type Auth struct {
 	nonAuthCredentialRebindUntil time.Time `json:"-"`
 	nonQuotaCooldownUntil        time.Time `json:"-"`
 	forceCooldownSeeded          bool      `json:"-"`
+	// credQuotaProbeCause accumulates what the causes of the active
+	// credential_quota block require from a usage probe before it may release
+	// the block, each until the deadline of its cause. It outlives later errors
+	// in LastError and later rejections in the cooldown signals, and is
+	// persisted with the auth-level cooldown record.
+	credQuotaProbeCause quotaProbeCause `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`

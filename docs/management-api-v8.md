@@ -150,7 +150,9 @@ observations do not provide a ranking; credentials without a usable reset are
 skipped only while another candidate has one, and when no candidate has one the
 selector uses round-robin. Other providers use the same round-robin fallback.
 Model-specific additional limits, code-review limits, and paid overage do not
-influence this strategy. Existing quota cooldowns still govern availability.
+influence this strategy. Existing quota cooldowns still govern availability; an
+available usage probe can release a credential-level quota cooldown early (see
+below).
 
 Established sessions keep their credential even when another account gains an
 earlier reset or higher manual priority. An unavailable, disabled, or removed
@@ -197,9 +199,54 @@ different accounts. Quota refresh probes do not update this activity.
 Quota observations come from normal upstream responses and successful Codex or
 Claude usage probes through `POST /v8/management/requests/api-call`. Refresh quotas
 in CPAMC after adding accounts or restarting to initialize accounts that have
-not yet served requests. Probes update observations without clearing cooldowns or
-counting as model requests. No background token consumption is generated: the
-strategy routes incoming work. It does not initiate traffic to spend a balance.
+not yet served requests. Probes update observations without counting as model
+requests. A probe does not clear cooldowns, with one exception: when the
+credential sits in an active credential-level `credential_quota` cooldown (a usage
+limit `429` that blocks the whole account) and the probe reports at least one
+quota window and shows quota left in every window it reports, the probe runs the
+same reset as `POST /v8/management/routing/cooldown/reset`. A Claude window that
+has not started yet (utilization `0` without `resets_at`) counts as unused. For
+Codex the probe must also report `limit_reached: false` and `allowed: true`, and
+no entry of `additional_rate_limits` may report `limit_reached: true` or
+`allowed: false`: without model-level cooling a model-specific limit (for example
+Spark) blocks the whole credential like the main one, so a reached additional
+limit keeps the cooldown and its observation carries
+`X-Codex-Additional-Limit-Reached: true`. A probe whose body carries a malformed
+window, an `additional_rate_limits` list that is not an array, or an entry
+without a `rate_limit` carrying both flags never qualifies (a lone
+`allowed: false` or `limit_reached: true` still sets
+`X-Codex-Additional-Limit-Reached: true`); its observation
+carries the synthetic signal `X-Quota-Probe-Incomplete: true` in `quota.signals`
+of `GET /v8/management/credentials` until the next observation replaces it. A
+probe whose window routing cannot evaluate (a reset that has already passed or
+is not a Unix timestamp in seconds) never qualifies either. Like
+the manual reset, this clears every cooldown on the credential, including
+model-scoped quota blocks held alongside the credential-level one, non-quota model
+cooldowns (for example `transient_error` or `model_not_supported`), and forced
+cooldowns. The reset is skipped for disabled or terminally unauthorized
+credentials, when the only quota block is model-scoped (the probe cannot tell
+which model a block belongs to), when the credential changed while the probe was in
+flight, and when the recorded cause of the block is a limit the probe does not
+report: a Codex account-wide quota error (`insufficient_quota`,
+`credit_balance_exhausted`, or `subscription_sharing_usage_limit_exceeded`, which
+stay credential-level even with model-level cooling) or a Claude rejection on a
+claim other than the shared 5h and 7d windows (for example `seven_day_opus` or an
+overage claim). A Claude rejection of the 5h or 7d window also needs that window
+in the probe. Each such cause holds until the deadline its own `429` set, even
+after a later error on another model or a longer rejection on another claim, and
+across restarts (the cooldown state record keeps the deadlines in
+`cred_quota_probe_hidden_until`, `cred_quota_probe_claude_5h_until` and
+`cred_quota_probe_claude_7d_until`) and credential reloads. Once a cause has
+ended, a probe may release the block even while a longer cause still runs. A
+credential registered with an active block takes its cause from the `LastError`
+and cooldown signals it carries, held until the block ends. With
+`upstream.codex.model-level-cooling` or `upstream.claude.model-level-cooling`
+enabled, other usage-limit `429`s produce
+model-scoped blocks, so probes do not release them early. The probe response
+format is unchanged; the release shows up in `quota_blocked` and `cooldowns` of
+`GET /v8/management/credentials`. No background token consumption is generated:
+the strategy routes incoming work. It does not initiate traffic to spend a
+balance.
 
 For a local CPAMC build, copy its generated `dist/index.html` to the server's
 `static/management.html` and set `management.disable-auto-update-panel: true`
@@ -1129,8 +1176,8 @@ retain the corresponding business operation's fields.
 | `/config/upstream/<provider>` | GET, PUT, PATCH, DELETE | Manage shared provider settings. |
 | `/server/server-id` | GET | Get the active deployment UUID. |
 | `/server/latest-version` | GET | Get latest release information. |
-| `/requests/api-call` | POST | Make an authenticated upstream call. |
-| `/routing/cooldown/reset` | POST | Clear credential cooldown. |
+| `/requests/api-call` | POST | Make an authenticated upstream call. A successful Codex or Claude usage probe records a quota observation and may release a credential-level quota cooldown (see [Subscription priority and session affinity](#subscription-priority-and-session-affinity)). |
+| `/routing/cooldown/reset` | POST | Clear credential cooldown. Available usage probes trigger the same reset for credentials in a credential-level quota cooldown. |
 | `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/routing/activity` | GET | Get each credential's latest actual selection time. |
