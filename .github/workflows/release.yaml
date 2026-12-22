@@ -85,6 +85,18 @@ jobs:
             cat "$changelog_notes_file"
           } > "$updated_notes_file"
 
+          # Prefer curated notes for annotated Kybernis tags. Long fork histories can
+          # otherwise exceed GitHub's 125,000-character release body limit.
+          if [[ "$GITHUB_REF_NAME" == v*-kybernisapp.* ]]; then
+            git for-each-ref --format='%(body)' "refs/tags/$GITHUB_REF_NAME" > "$changelog_entries_file"
+            if grep -q '[^[:space:]]' "$changelog_entries_file"; then
+              cat "$changelog_entries_file" "$release_notes_file" "$generated_notes_file" > "$updated_notes_file"
+            fi
+          fi
+          if (( $(wc -c < "$updated_notes_file") > 120000 )); then
+            cat "$release_notes_file" "$generated_notes_file" > "$updated_notes_file"
+          fi
+
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$updated_notes_file"
           else

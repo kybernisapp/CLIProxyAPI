@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - v*
+      # Fork releases publish GitHub archives only. The Docker Hub target belongs to upstream.
+      - '!v*-kybernisapp.*'
 
 env:
   APP_NAME: CLIProxyAPI
