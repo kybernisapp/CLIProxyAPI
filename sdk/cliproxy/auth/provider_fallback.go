@@ -333,7 +333,7 @@ func executeWithProviderFallback[T any](m *Manager, ctx context.Context, provide
 	// Both legs share upstream's Antigravity credential tracker, so the fallback
 	// leg is held to the replay rules of the credentials the primary leg tried, and
 	// the primary leg records a credential pin it sets.
-	ctx = withCredentialPinRecord(withAntigravityRequestCredentialTracking(ctx, req, opts))
+	ctx = withCredentialPinRecord(m.withRequestCredentialTrackingForProviders(ctx, m.normalizeProviders(providers), req, opts))
 	fallback := m.providerFallbackFor(ctx, providers, req, opts)
 	if fallback.mode == "always" && fallback.target != "" {
 		// Mode always skips the primary leg, where a continuation is pinned to its

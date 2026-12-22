@@ -89,16 +89,10 @@ func DefaultSelection() SelectionConfig {
 
 // normalizeLegacyStrategy maps routing.strategy and its aliases to a selection slot.
 func normalizeLegacyStrategy(strategy string) string {
-	switch strings.ToLower(strings.TrimSpace(strategy)) {
-	case "weighted-round-robin", "weightedroundrobin", "wrr":
-		return SelectionWeightedRoundRobin
-	case "fill-first", "fillfirst", "ff":
-		return SelectionFillFirst
-	case "earliest-reset":
-		return SelectionEarliestReset
-	default:
-		return SelectionRoundRobin
+	if slot, ok := NormalizeRoutingStrategy(strategy); ok {
+		return slot
 	}
+	return SelectionRoundRobin
 }
 
 // EffectiveSelection returns routing.selection when set, otherwise the selection

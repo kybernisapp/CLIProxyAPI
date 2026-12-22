@@ -328,3 +328,28 @@ func TestPatchAuthFileFieldsV8ReleasesStatusLockBeforePersistHook(t *testing.T) 
 		t.Fatal("field patch did not finish after releasing persist hook")
 	}
 }
+
+func TestQuotaReserveAndModelAliasesPatchTogether(t *testing.T) {
+	h, manager, filePath := newQuotaReserveV8Fixture(t)
+	const aliases = `"model_aliases":[{"name":"claude-opus-5-6","alias":"opus"}]`
+	rec := patchQuotaReserveFieldsV8(t, h, aliases+`,"quota_reserve":{"percent":40}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("omitting steps: status %d, want conflict", rec.Code)
+	}
+	if _, ok := mustGetAuth(t, manager, "reserved.json").Metadata["model_aliases"]; ok {
+		t.Fatal("rejected update changed aliases")
+	}
+	rec = patchQuotaReserveFieldsV8(t, h, aliases+`,"quota_reserve":{"percent":40,"steps":[20,10]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("combined patch: status %d: %s", rec.Code, rec.Body.String())
+	}
+	current := mustGetAuth(t, manager, "reserved.json")
+	got := coreauth.OAuthModelAliasesFromAttributes(current.Attributes)
+	if len(got) != 1 || got[0].Name != "claude-opus-5-6" || got[0].Alias != "opus" || current.Attributes[coreauth.AttributeQuotaReserveSteps] != "[20,10]" {
+		t.Fatal("combined patch did not activate aliases and reserve steps")
+	}
+	saved := readPersistedAuthFile(t, filePath)
+	if saved["model_aliases"] == nil || saved["quota_reserve"] == nil {
+		t.Fatal("combined patch did not persist both changes")
+	}
+}

@@ -200,13 +200,6 @@ func (c quotaProbeCause) union(other quotaProbeCause) quotaProbeCause {
 	}
 }
 
-func laterTime(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
-}
-
 // claudeWindowsAt lists the shared Claude windows the probe must report at now.
 func (c quotaProbeCause) claudeWindowsAt(now time.Time) []string {
 	var windows []string

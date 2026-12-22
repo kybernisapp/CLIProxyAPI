@@ -1,11 +1,11 @@
 package management
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -65,23 +65,7 @@ func authFileQuotaReservePolicyFromJSON(data []byte, provider string) (coreauth.
 
 // validateAuthFileQuotaReservePatchV8 runs before other fields can mutate nested metadata.
 // An older editor must explicitly acknowledge removing stages instead of silently losing them.
-func validateAuthFileQuotaReservePatchV8(auth *coreauth.Auth, fields map[string]json.RawMessage) (map[string]any, int, error) {
-	for fieldPath := range fields {
-		if rootAuthFileField(fieldPath) == authFileQuotaReserveField && fieldPath != authFileQuotaReserveField {
-			return nil, http.StatusBadRequest, fmt.Errorf("quota_reserve does not support nested fields")
-		}
-	}
-	raw, exists := fields[authFileQuotaReserveField]
-	if !exists {
-		return nil, 0, nil
-	}
-	value, errDecode := decodeAuthFileFieldValue(raw)
-	if errDecode != nil {
-		return nil, http.StatusBadRequest, fmt.Errorf("invalid field quota_reserve")
-	}
-	if value == nil {
-		return nil, 0, nil
-	}
+func validateAuthFileQuotaReservePatchV8(auth *coreauth.Auth, value any) (map[string]any, int, error) {
 	if !coreauth.QuotaReserveSupportedProvider(auth.Provider) {
 		return nil, http.StatusBadRequest, fmt.Errorf("quota reserve is supported for codex and claude")
 	}
